@@ -205,6 +205,11 @@ Notes:
   preserves the original job/build, clears its error, and atomically reserves
   a new daily start when returning the job to the capped queue.
 - The local Windows monitor reads a bounded owner-only job list every 15 seconds.
+  Double-click `OpenShelf Studio.exe` in the repository root to open it. This
+  console-free Windows launcher uses the checkout's root `.venv` and existing
+  `pipeline/scripts/job-monitor.pyw`; it must stay beside the checkout.
+  `scripts/build-job-monitor.ps1` builds the ignored executable from
+  `scripts/job-monitor-launcher.cs` with the Windows .NET Framework compiler.
   It shows queued, running, expired-lease (stuck), and recent terminal jobs,
   plus the local consumer process and log. Queued jobs have normal or high
   priority; claim takes high-priority queued jobs first and preserves FIFO within
@@ -279,7 +284,8 @@ plans/                  # design docs and plans
   astra-prototype/      # standalone Astra game experiment; SPEC.md, static dist/, local model preview
 design-qa.md             # catalog visual comparison and responsive QA record
 .github/workflows/      # full offline Python/API/client and browser regression gates
-scripts/                # PC setup and local monitor launcher
+scripts/                # PC setup, local monitor launcher source and Windows EXE build
+OpenShelf Studio.exe    # (gitignored) double-click Windows monitor launcher
 ```
 
 ## Root Commands

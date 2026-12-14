@@ -156,9 +156,24 @@ bound to 127.0.0.1 may serve this output directory for listening.
 
 ## Outbound generation consumer
 
-`scripts/open-job-monitor.cmd` launches Windows OpenShelf Studio with
-the root `.venv`; `pipeline/scripts/job-monitor.pyw` can also be run with that
-environment's `pythonw.exe`. Its HTTP server binds only to 127.0.0.1 on a random
+Double-click the repository-root `OpenShelf Studio.exe` to launch Windows
+OpenShelf Studio. The console-free executable resolves the checkout from its
+own directory and runs `pipeline/scripts/job-monitor.pyw` with the root
+`.venv`'s `pythonw.exe`, setting the working directory to the checkout. It shows
+a native setup message if the Python runtime or monitor entry point is missing.
+Keep the executable in the repository root; a Windows shortcut may point to it.
+It uses the existing local environment and credentials rather than bundling
+Python, TTS models, or secrets. Rebuild the ignored executable from the tracked
+`scripts/job-monitor-launcher.cs` source with:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-job-monitor.ps1
+```
+
+The build uses the installed Windows .NET Framework C# compiler and requires no
+package downloads. `scripts/open-job-monitor.cmd` remains an alternative;
+`pipeline/scripts/job-monitor.pyw` can also be run with the root environment's
+`pythonw.exe`. Its HTTP server binds only to 127.0.0.1 on a random
 port inside a private embedded WebView2 window. A native request handler adds
 the session token only to this server's API requests; there are no saved web
 links or browser session tokens to expire. The request event is explicitly
