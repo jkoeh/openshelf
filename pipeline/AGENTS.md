@@ -95,6 +95,14 @@ under `pipeline/src/openshelf/pipeline/engines/`.
   The child receives its exact API base and PC credential in environment variables
   for the final authenticated D1 catalog sync; it never receives the owner token.
   Credentials are not printed or written to artifacts.
+- The repository-root `OpenShelf Studio.exe` is the double-click Windows launcher.
+  It runs `pipeline/scripts/job-monitor.pyw` with the root `.venv`'s `pythonw.exe`,
+  without a console, and resolves paths from the executable's own directory.
+  Missing checkout/runtime files show a native setup message.
+  `scripts/build-job-monitor.ps1` builds it from `scripts/job-monitor-launcher.cs`
+  using the installed Windows .NET Framework compiler; the binary is ignored.
+  It is a local checkout launcher, not a bundled Python/TTS distribution.
+  `scripts/open-job-monitor.cmd` remains an alternative launcher.
 - `pipeline/scripts/job-monitor.pyw` launches Windows OpenShelf Studio, a pywebview
   WebView2 window hosting the local dashboard. It reads the
   ignored production owner token for owner-only queue/priority/cancel calls and

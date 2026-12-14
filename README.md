@@ -242,7 +242,16 @@ Rights, archive, and empty-text checks still apply.
 
 ### Windows job monitor
 
-Double-click `scripts/open-job-monitor.cmd` after the root `.venv` is set up.
+Double-click **OpenShelf Studio.exe** in the repository root after the root
+`.venv` is set up. Keep the executable beside this checkout; you can create a
+Windows shortcut to it. To build or rebuild it, run:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-job-monitor.ps1
+```
+
+The executable uses the existing Python environment without opening a console.
+`scripts/open-job-monitor.cmd` is also available as an alternative launcher.
 The Windows Studio app embeds the dashboard and automatically starts or adopts
 the production consumer. Install `pywebview>=6,<7` in the root environment;
 Microsoft WebView2 Runtime is required. The dashboard shows pending, running, expired-lease (stuck), and recent jobs,

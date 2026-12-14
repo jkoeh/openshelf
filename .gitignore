@@ -6,6 +6,7 @@ download/
 audio/
 pipeline/voices/
 .env
+/OpenShelf Studio.exe
 
 # Python
 __pycache__/
