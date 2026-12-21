@@ -241,6 +241,14 @@ immediately terminates the child; only network failures get a bounded grace
 period. On success it reports the resulting slugs; the Worker
 independently verifies R2 before marking the job complete.
 
+New signed-in account documents require the `user_documents` claim capability.
+The consumer renews the lease, validates and stores a reading EPUB via the
+leased Worker route before starting the local DAG, and reports completion with
+`author_slug=user-book` and the UUID as `title_slug`. The fixed upload root
+stays separate from legacy publications and catalog repair. Studio displays
+only generic account-document metadata and hides owner job actions on these
+entries. The processing subprocess exposes no output to the Studio log.
+
 Earlier jobs that failed with `BOOK_TOO_LONG` can be retried through the owner
 API with the updated consumer. Retry keeps the original build ID and still
 performs all rights, archive, and nonempty-text checks.

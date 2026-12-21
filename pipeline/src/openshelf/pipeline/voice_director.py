@@ -2544,7 +2544,7 @@ class AudioDirector:
     def __init__(
         self,
         engine: TTSEngine,
-        llm: LLMClient,
+        llm: LLMClient | None,
         aligner: WordAligner,
         build_dir: str | os.PathLike[str] | None = None,
         sample_rate: int | None = None,
@@ -2560,6 +2560,8 @@ class AudioDirector:
             raise ValueError("cast_mode must be 'solo' or 'multicast'")
         if performance_direction_mode not in PERFORMANCE_DIRECTION_MODES:
             raise ValueError("performance_direction_mode must be 'batched', 'chunk', or 'off'")
+        if llm is None and (cast_mode != "solo" or performance_direction_mode != "off"):
+            raise ValueError("a director without an LLM requires solo cast and performance direction off")
         self.cast_mode = cast_mode
         self.performance_direction_mode = performance_direction_mode
         self.last_chapter_error: str | None = None
@@ -2570,13 +2572,18 @@ class AudioDirector:
         ctx: BookContext,
         narrator_voice_override: VoiceSpec | None = None,
     ) -> CharacterRegistry:
-        registry = build_character_registry(
-            ctx=ctx,
-            llm=self.llm,
-            prompt_cfg=self.engine.registry_prompt_config(),
-            voice_pool=self.engine.available_voices(),
-            narrator_voice_override=narrator_voice_override,
-        )
+        if self.llm is None:
+            if narrator_voice_override is None:
+                raise ValueError("a director without an LLM requires a fixed narrator voice")
+            registry = CharacterRegistry(narrator_voice=narrator_voice_override, characters={})
+        else:
+            registry = build_character_registry(
+                ctx=ctx,
+                llm=self.llm,
+                prompt_cfg=self.engine.registry_prompt_config(),
+                voice_pool=self.engine.available_voices(),
+                narrator_voice_override=narrator_voice_override,
+            )
         if self.build_dir is not None:
             self.build_dir.mkdir(parents=True, exist_ok=True)
             path = self.build_dir / "character_registry.json"

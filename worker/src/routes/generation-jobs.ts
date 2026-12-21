@@ -8,6 +8,7 @@ import { createOpenAPIApp } from "../utils/openapi-app";
 import { r2Key } from "../utils/r2-keys";
 import { SourceIdSchema, sourceTitleSlug } from "../utils/source-editions";
 import { syncPublishedBook } from "../utils/published-catalog";
+import { sessionUser } from "../utils/session";
 
 const Id = z.object({
 	id: z
@@ -25,6 +26,7 @@ const Job = z
 		author_slug: z.string().nullable(),
 		title_slug: z.string().nullable(),
 		error_code: JobErrorCode.nullable(),
+		can_retry: z.boolean().optional(),
 		created_at: z.string(),
 		updated_at: z.string(),
 	})
@@ -55,6 +57,7 @@ const Claim = z.object({
 	expressive: z.boolean().default(false),
 	mandarin: z.boolean().default(false),
 	documents: z.boolean().default(false),
+	user_documents: z.boolean().default(false),
 });
 const Lease = z.object({ lease_token: z.string().uuid() });
 const Progress = Lease.extend({
@@ -116,7 +119,7 @@ const cancel = createRoute({
 	method: "post",
 	path: "/:id/cancel",
 	tags: ["generation"],
-	summary: "Owner cancels queued or running work",
+	summary: "Authorized user cancels queued or running work",
 	request: { params: Id },
 	responses: {
 		200: jobResponse,
@@ -249,8 +252,20 @@ interface ManagedRow extends Row {
 	author: string;
 	priority: number;
 	lease_until: string | null;
+	account_upload: number;
 }
-function publicJob(row: Row): z.infer<typeof Job> {
+interface AccountUpload {
+	id: string;
+	user_id: string;
+	visibility: "private" | "public";
+}
+const privateNoStore = { "Cache-Control": "private, no-store" };
+const USER_DAILY_STARTS = 3;
+const jobNotFound = { error: { code: "NOT_FOUND", message: "Job not found" } };
+const sourceNotFound = { error: { code: "NOT_FOUND", message: "Source edition not indexed" } };
+const isDocument = (sourceId: string) => sourceId.startsWith("ownerupload:");
+const canRetry = (row: Row) => ["failed", "canceled"].includes(row.state) && row.attempts < 3;
+function publicJob(row: Row, accountUpload = false): z.infer<typeof Job> {
 	return {
 		id: row.id,
 		source_id: row.source_id,
@@ -262,6 +277,7 @@ function publicJob(row: Row): z.infer<typeof Job> {
 		error_code: publicJobError(row.error_code),
 		created_at: row.created_at,
 		updated_at: row.updated_at,
+		...(accountUpload ? { can_retry: canRetry(row) } : {}),
 	};
 }
 const fields =
@@ -269,12 +285,17 @@ const fields =
 const managedFields = `${fields
 	.split(",")
 	.map((field) => `j.${field}`)
-	.join(",")},j.priority,j.lease_until,b.title,b.author`;
+	.join(",")},j.priority,j.lease_until,b.title,b.author,(u.user_id IS NOT NULL) AS account_upload`;
+const managedFrom = `FROM generation_jobs j JOIN source_books b ON b.source_id=j.source_id
+	LEFT JOIN owner_uploads u ON u.source_id=j.source_id`;
 function managedJob(row: ManagedRow): z.infer<typeof ManagedJob> {
 	return {
 		...publicJob(row),
-		title: row.title,
-		author: row.author,
+		...(row.account_upload
+			? { source_id: "user-document", author_slug: null, title_slug: null, error_code: null }
+			: {}),
+		title: row.account_upload ? "User document" : row.title,
+		author: row.account_upload ? "Private" : row.author,
 		priority: row.priority,
 		attempts: row.attempts,
 		lease_until: row.lease_until,
@@ -290,11 +311,22 @@ const slug = (value: string) =>
 async function get(db: D1Database, id: string) {
 	return db.prepare(`SELECT ${fields} FROM generation_jobs WHERE id=?`).bind(id).first<Row>();
 }
+async function getAccountUpload(db: D1Database, sourceId: string) {
+	return isDocument(sourceId)
+		? db
+				.prepare(
+					"SELECT id,user_id,visibility FROM owner_uploads WHERE source_id=? AND user_id IS NOT NULL",
+				)
+				.bind(sourceId)
+				.first<AccountUpload>()
+		: null;
+}
+async function isUploadCreator(request: Request, env: Env, upload: AccountUpload) {
+	return (await sessionUser(request, env))?.id === upload.user_id;
+}
 async function getManaged(db: D1Database, id: string) {
 	return db
-		.prepare(
-			`SELECT ${managedFields} FROM generation_jobs j JOIN source_books b ON b.source_id=j.source_id WHERE j.id=?`,
-		)
+		.prepare(`SELECT ${managedFields} ${managedFrom} WHERE j.id=?`)
 		.bind(id)
 		.first<ManagedRow>();
 }
@@ -315,19 +347,33 @@ const reservation = (
 	db: D1Database,
 	id: string,
 	timestamp: string,
-	condition = "1=1",
-	values: string[] = [],
+	condition: string,
+	values: string[],
+	userId: string | null,
 ) =>
 	db
-		.prepare(`INSERT INTO generation_starts(id,day,created_at)
-	SELECT ?,?,? WHERE (SELECT COUNT(*) FROM generation_starts WHERE day=?) < 300 AND ${condition}`)
-		.bind(id, timestamp.slice(0, 10), timestamp, timestamp.slice(0, 10), ...values);
+		.prepare(`INSERT INTO generation_starts(id,day,created_at,user_id)
+	SELECT ?,?,?,? WHERE (SELECT COUNT(*) FROM generation_starts WHERE day=?) < 300
+	AND (? IS NULL OR (SELECT COUNT(*) FROM generation_starts WHERE user_id=? AND day=?) < ${USER_DAILY_STARTS})
+	AND ${condition}`)
+		.bind(
+			id,
+			timestamp.slice(0, 10),
+			timestamp,
+			userId,
+			timestamp.slice(0, 10),
+			userId,
+			userId,
+			timestamp.slice(0, 10),
+			...values,
+		);
 
 async function verifyPublished(
 	env: Env,
 	row: Row,
 	author: string,
 	title: string,
+	accountUpload: boolean,
 ): Promise<boolean> {
 	const language = await env
 		.JOB_DB!.prepare("SELECT language FROM source_books WHERE source_id=?")
@@ -341,13 +387,13 @@ async function verifyPublished(
 				: "kokoro-af-heart";
 	const manifest = await env.R2_BUCKET.get(r2Key.bookManifest(author, title));
 	if (!manifest) return false;
-	const book = (await manifest.json()) as {
+	const book = (await manifest.json().catch(() => null)) as {
 		source?: string;
 		renditions?: Record<string, { current_build?: string }>;
-	};
+	} | null;
 	if (
-		book.source !==
-		(row.source_id.startsWith("ownerupload:")
+		book?.source !==
+		(isDocument(row.source_id)
 			? "local"
 			: row.source_id.startsWith("standardebooks:")
 				? "standard-ebooks"
@@ -356,36 +402,49 @@ async function verifyPublished(
 					: "gutenberg")
 	)
 		return false;
-	if (book.renditions?.[selectedRendition]?.current_build !== row.build_id) return false;
+	if (book?.renditions?.[selectedRendition]?.current_build !== row.build_id) return false;
 	const rendition = await env.R2_BUCKET.get(
 		r2Key.renditionManifest(author, title, selectedRendition, row.build_id),
 	);
 	if (!rendition) return false;
-	const data = (await rendition.json()) as {
+	const data = (await rendition.json().catch(() => null)) as {
 		version?: number;
 		build?: string;
 		sections?: { sequence: number }[];
-	};
+	} | null;
 	if (
-		data.version !== 2 ||
+		data?.version !== 2 ||
 		data.build !== row.build_id ||
 		!Array.isArray(data.sections) ||
 		data.sections.length === 0
 	)
 		return false;
-	if (
-		!(await env.R2_BUCKET.head(r2Key.sectionData(author, title, selectedRendition, row.build_id)))
-	)
-		return false;
-	for (const section of data.sections)
-		if (
-			!Number.isInteger(section.sequence) ||
-			section.sequence < 1 ||
-			!(await env.R2_BUCKET.head(
-				r2Key.audio(author, title, selectedRendition, row.build_id, section.sequence),
-			))
-		)
-			return false;
+	const sequences = data.sections.map((section) => section?.sequence);
+	if (sequences.some((sequence) => !Number.isInteger(sequence) || sequence < 1)) return false;
+	const audioKeys = sequences.map((sequence) =>
+		r2Key.audio(author, title, selectedRendition, row.build_id, sequence),
+	);
+	const sectionDataKey = r2Key.sectionData(author, title, selectedRendition, row.build_id);
+	if (accountUpload) {
+		const missing = new Set(audioKeys);
+		if (missing.size !== sequences.length || sequences.length > 5000) return false;
+		if (!(await env.R2_BUCKET.head(r2Key.epub(author, title)))?.size) return false;
+		missing.add(sectionDataKey);
+		const prefix = `${r2Key.buildPrefix(author, title, selectedRendition, row.build_id)}/`;
+		let cursor: string | undefined;
+		do {
+			const page = await env.R2_BUCKET.list({ prefix, cursor });
+			for (const object of page.objects) {
+				if (object.size > 0) missing.delete(object.key);
+			}
+			cursor = page.truncated ? page.cursor : undefined;
+		} while (cursor && missing.size);
+		return missing.size === 0;
+	}
+	if (!(await env.R2_BUCKET.head(sectionDataKey))) return false;
+	for (const key of audioKeys) {
+		if (!(await env.R2_BUCKET.head(key))) return false;
+	}
 	return true;
 }
 
@@ -397,35 +456,47 @@ owner.openapi(create, async (c) => {
 	if (!(await c.env.CREATE_RATE_LIMITER!.limit({ key: `create:${ip}` })).success)
 		return c.json({ error: { code: "RATE_LIMITED", message: "Try again later" } }, 429);
 	const { source_id, regenerate, mode } = c.req.valid("json");
-	const authStatus =
-		source_id.startsWith("ownerupload:") ||
+	const db = c.env.JOB_DB!;
+	const upload = await getAccountUpload(db, source_id);
+	const source = await db
+		.prepare("SELECT author_slug,language FROM source_books WHERE source_id=?")
+		.bind(source_id)
+		.first<{ author_slug: string | null; language: string }>();
+	if (isDocument(source_id) && !source) return c.json(sourceNotFound, 404, privateNoStore);
+	const cache = upload ? privateNoStore : noStore;
+	if (upload) {
+		if (!(await isUploadCreator(c.req.raw, c.env, upload)))
+			return c.json(sourceNotFound, 404, cache);
+		if (mode !== "standard" || regenerate)
+			return c.json(
+				{
+					error: {
+						code: "UNSUPPORTED_JOB",
+						message: "A document upload supports one standard generation job",
+					},
+				},
+				400,
+				cache,
+			);
+	} else if (
+		isDocument(source_id) ||
 		mode === "expressive" ||
 		regenerate ||
 		c.req.header("Authorization")
-			? await auth(c.req.raw, c.env)
-			: 0;
-	if (authStatus)
-		return c.json(
-			{
-				error: {
-					code: authStatus === 429 ? "RATE_LIMITED" : "UNAUTHORIZED",
-					message: "Invalid credential or too many attempts",
+	) {
+		const authStatus = await auth(c.req.raw, c.env);
+		if (authStatus)
+			return c.json(
+				{
+					error: {
+						code: authStatus === 429 ? "RATE_LIMITED" : "UNAUTHORIZED",
+						message: "Invalid credential or too many attempts",
+					},
 				},
-			},
-			authStatus,
-		);
-	const db = c.env.JOB_DB!;
-	const source = await db
-		.prepare("SELECT source_id,author_slug,title_slug,language FROM source_books WHERE source_id=?")
-		.bind(source_id)
-		.first<{
-			source_id: string;
-			author_slug: string | null;
-			title_slug: string | null;
-			language: string;
-		}>();
-	if (!source)
-		return c.json({ error: { code: "NOT_FOUND", message: "Source edition not indexed" } }, 404);
+				authStatus,
+			);
+	}
+	if (!source) return c.json(sourceNotFound, 404);
 	if (
 		!["en", "zh"].includes(source.language) ||
 		(mode === "expressive" && source.language !== "en")
@@ -438,7 +509,7 @@ owner.openapi(create, async (c) => {
 				},
 			},
 			400,
-			noStore,
+			cache,
 		);
 	if (
 		await db
@@ -455,25 +526,30 @@ owner.openapi(create, async (c) => {
 				},
 			},
 			409,
-			noStore,
+			cache,
 		);
-	const existing = await db
-		.prepare(
-			`SELECT ${fields} FROM generation_jobs WHERE source_id=? AND state IN ('queued','running') LIMIT 1`,
-		)
-		.bind(source_id)
-		.first<Row>();
+	const scope = upload ? "source_id=?" : "source_id=? AND state IN ('queued','running')";
+	const findExisting = () =>
+		db
+			.prepare(
+				`SELECT ${fields} FROM generation_jobs WHERE ${scope} ORDER BY created_at DESC LIMIT 1`,
+			)
+			.bind(source_id)
+			.first<Row>();
+	const existing = await findExisting();
 	if (existing)
 		return existing.mode === mode
-			? c.json(publicJob(existing), 200, noStore)
+			? c.json(publicJob(existing, !!upload), 200, cache)
 			: c.json(
 					{ error: { code: "ACTIVE_JOB", message: "This edition already has an active job" } },
 					409,
+					cache,
 				);
 	if (source.author_slug && !regenerate)
 		return c.json(
 			{ error: { code: "ALREADY_AVAILABLE", message: "This edition is already available" } },
 			409,
+			cache,
 		);
 	const timestamp = now(),
 		id = crypto.randomUUID(),
@@ -485,8 +561,9 @@ owner.openapi(create, async (c) => {
 				db,
 				start,
 				timestamp,
-				"(SELECT COUNT(*) FROM generation_jobs WHERE state='queued') < 3 AND NOT EXISTS(SELECT 1 FROM generation_jobs WHERE source_id=? AND state IN ('queued','running'))",
+				`(SELECT COUNT(*) FROM generation_jobs WHERE state='queued') < 3 AND NOT EXISTS(SELECT 1 FROM generation_jobs WHERE ${scope})`,
 				[source_id],
+				upload?.user_id ?? null,
 			),
 			db
 				.prepare(`INSERT INTO generation_jobs(id,source_id,mode,build_id,start_id,state,stage,created_at,updated_at)
@@ -495,39 +572,23 @@ owner.openapi(create, async (c) => {
 				.bind(id, source_id, mode, build, start, timestamp, timestamp, start),
 		]);
 	} catch {
-		const duplicate = await db
-			.prepare(
-				`SELECT ${fields} FROM generation_jobs WHERE source_id=? AND state IN ('queued','running') LIMIT 1`,
-			)
-			.bind(source_id)
-			.first<Row>();
-		if (duplicate)
-			return duplicate.mode === mode
-				? c.json(publicJob(duplicate), 200, noStore)
-				: c.json(
-						{ error: { code: "ACTIVE_JOB", message: "This edition already has an active job" } },
-						409,
-					);
-		return c.json({ error: { code: "LIMIT_REACHED", message: "Generation quota reached" } }, 429);
+		// Concurrent requests can race with an existing job in this source scope.
 	}
-	const job = await get(db, id);
+	const job = (await get(db, id)) ?? (await findExisting());
 	if (!job) {
-		const duplicate = await db
-			.prepare(
-				`SELECT ${fields} FROM generation_jobs WHERE source_id=? AND state IN ('queued','running') LIMIT 1`,
-			)
-			.bind(source_id)
-			.first<Row>();
-		if (duplicate)
-			return duplicate.mode === mode
-				? c.json(publicJob(duplicate), 200, noStore)
-				: c.json(
-						{ error: { code: "ACTIVE_JOB", message: "This edition already has an active job" } },
-						409,
-					);
-		return c.json({ error: { code: "LIMIT_REACHED", message: "Generation quota reached" } }, 429);
+		return c.json(
+			{ error: { code: "LIMIT_REACHED", message: "Generation quota reached" } },
+			429,
+			cache,
+		);
 	}
-	return c.json(publicJob(job), 200, noStore);
+	if (job.mode !== mode)
+		return c.json(
+			{ error: { code: "ACTIVE_JOB", message: "This edition already has an active job" } },
+			409,
+			cache,
+		);
+	return c.json(publicJob(job, !!upload), 200, cache);
 });
 owner.openapi(status, async (c) => {
 	if (!ready(c.env))
@@ -535,8 +596,16 @@ owner.openapi(status, async (c) => {
 	const ip = c.req.header("CF-Connecting-IP") ?? "unknown";
 	if (!(await c.env.SEARCH_RATE_LIMITER!.limit({ key: `job-status:${ip}` })).success)
 		return c.json({ error: { code: "RATE_LIMITED", message: "Try again later" } }, 429);
-	const job = await get(c.env.JOB_DB!, c.req.valid("param").id);
-	if (job?.source_id.startsWith("ownerupload:")) {
+	const db = c.env.JOB_DB!;
+	const job = await get(db, c.req.valid("param").id);
+	if (!job) return c.json(jobNotFound, 404, privateNoStore);
+	const upload = await getAccountUpload(db, job.source_id);
+	if (upload) {
+		return (await isUploadCreator(c.req.raw, c.env, upload))
+			? c.json(publicJob(job, true), 200, privateNoStore)
+			: c.json(jobNotFound, 404, privateNoStore);
+	}
+	if (isDocument(job.source_id)) {
 		const authStatus = await auth(c.req.raw, c.env);
 		if (authStatus)
 			return c.json(
@@ -544,14 +613,19 @@ owner.openapi(status, async (c) => {
 				authStatus,
 			);
 	}
-	return job
-		? c.json(publicJob(job), 200, noStore)
-		: c.json({ error: { code: "NOT_FOUND", message: "Job not found" } }, 404);
+	return c.json(publicJob(job), 200, noStore);
 });
 owner.openapi(cancel, async (c) => {
 	if (!ready(c.env))
 		return c.json({ error: { code: "UNAVAILABLE", message: "Generation is not configured" } }, 503);
-	const authStatus = await auth(c.req.raw, c.env);
+	const db = c.env.JOB_DB!,
+		id = c.req.valid("param").id;
+	const existing = await get(db, id);
+	if (!existing) return c.json(jobNotFound, 404, privateNoStore);
+	const upload = await getAccountUpload(db, existing.source_id);
+	if (upload && !(await isUploadCreator(c.req.raw, c.env, upload)))
+		return c.json(jobNotFound, 404, privateNoStore);
+	const authStatus = upload ? 0 : await auth(c.req.raw, c.env);
 	if (authStatus)
 		return c.json(
 			{
@@ -562,13 +636,14 @@ owner.openapi(cancel, async (c) => {
 			},
 			authStatus,
 		);
-	const db = c.env.JOB_DB!,
-		id = c.req.valid("param").id;
-	const existing = await get(db, id);
-	if (!existing) return c.json({ error: { code: "NOT_FOUND", message: "Job not found" } }, 404);
-	if (existing.state === "canceled") return c.json(publicJob(existing), 200, noStore);
+	const cache = upload ? privateNoStore : noStore;
+	if (existing.state === "canceled") return c.json(publicJob(existing, !!upload), 200, cache);
 	if (existing.state !== "queued" && existing.state !== "running")
-		return c.json({ error: { code: "NOT_CANCELABLE", message: "Job has already finished" } }, 409);
+		return c.json(
+			{ error: { code: "NOT_CANCELABLE", message: "Job has already finished" } },
+			409,
+			cache,
+		);
 	await db
 		.prepare(`UPDATE generation_jobs SET state='canceled',stage='canceled',lease_token=NULL,lease_until=NULL,updated_at=?
 		WHERE id=? AND state IN ('queued','running')`)
@@ -576,13 +651,24 @@ owner.openapi(cancel, async (c) => {
 		.run();
 	const updated = await get(db, id);
 	return updated?.state === "canceled"
-		? c.json(publicJob(updated), 200, noStore)
-		: c.json({ error: { code: "NOT_CANCELABLE", message: "Job has already finished" } }, 409);
+		? c.json(publicJob(updated, !!upload), 200, cache)
+		: c.json(
+				{ error: { code: "NOT_CANCELABLE", message: "Job has already finished" } },
+				409,
+				cache,
+			);
 });
 owner.openapi(retry, async (c) => {
 	if (!ready(c.env))
 		return c.json({ error: { code: "UNAVAILABLE", message: "Generation is not configured" } }, 503);
-	const authStatus = await auth(c.req.raw, c.env);
+	const db = c.env.JOB_DB!,
+		id = c.req.valid("param").id,
+		job = await get(db, id);
+	if (!job) return c.json(jobNotFound, 404, privateNoStore);
+	const upload = await getAccountUpload(db, job.source_id);
+	if (upload && !(await isUploadCreator(c.req.raw, c.env, upload)))
+		return c.json(jobNotFound, 404, privateNoStore);
+	const authStatus = upload ? 0 : await auth(c.req.raw, c.env);
 	if (authStatus)
 		return c.json(
 			{
@@ -593,10 +679,7 @@ owner.openapi(retry, async (c) => {
 			},
 			authStatus,
 		);
-	const db = c.env.JOB_DB!,
-		id = c.req.valid("param").id,
-		job = await get(db, id);
-	if (!job) return c.json({ error: { code: "NOT_FOUND", message: "Job not found" } }, 404);
+	const cache = upload ? privateNoStore : noStore;
 	if (
 		await db
 			.prepare(`SELECT 1 FROM book_deletions d JOIN source_books s
@@ -612,10 +695,14 @@ owner.openapi(retry, async (c) => {
 				},
 			},
 			409,
-			noStore,
+			cache,
 		);
-	if (!["failed", "canceled"].includes(job.state) || job.attempts >= 3)
-		return c.json({ error: { code: "NOT_RETRYABLE", message: "Job cannot be retried" } }, 409);
+	if (!canRetry(job))
+		return c.json(
+			{ error: { code: "NOT_RETRYABLE", message: "Job cannot be retried" } },
+			409,
+			cache,
+		);
 	const start = crypto.randomUUID(),
 		timestamp = now();
 	await db.batch([
@@ -625,6 +712,7 @@ owner.openapi(retry, async (c) => {
 			timestamp,
 			"(SELECT COUNT(*) FROM generation_jobs WHERE state='queued') < 3 AND EXISTS(SELECT 1 FROM generation_jobs WHERE id=? AND state IN ('failed','canceled') AND attempts<3)",
 			[id],
+			upload?.user_id ?? null,
 		),
 		db
 			.prepare(`UPDATE generation_jobs SET state='queued',stage='queued',start_id=?,error_code=NULL,updated_at=?
@@ -634,8 +722,8 @@ owner.openapi(retry, async (c) => {
 	]);
 	const updated = await get(db, id);
 	return updated?.state === "queued"
-		? c.json(publicJob(updated), 200, noStore)
-		: c.json({ error: { code: "LIMIT_REACHED", message: "Generation quota reached" } }, 429);
+		? c.json(publicJob(updated, !!upload), 200, cache)
+		: c.json({ error: { code: "LIMIT_REACHED", message: "Generation quota reached" } }, 429, cache);
 });
 
 const management = createOpenAPIApp<{ Bindings: Env }>();
@@ -659,12 +747,12 @@ management.openapi(listManaged, async (c) => {
 	const db = c.env.JOB_DB!;
 	const [active, recent] = await Promise.all([
 		db
-			.prepare(`SELECT ${managedFields} FROM generation_jobs j JOIN source_books b ON b.source_id=j.source_id
+			.prepare(`SELECT ${managedFields} ${managedFrom}
 			WHERE j.state IN ('queued','running')
 			ORDER BY CASE WHEN j.state='running' THEN 0 ELSE 1 END,j.priority DESC,j.created_at LIMIT 20`)
 			.all<ManagedRow>(),
 		db
-			.prepare(`SELECT ${managedFields} FROM generation_jobs j JOIN source_books b ON b.source_id=j.source_id
+			.prepare(`SELECT ${managedFields} ${managedFrom}
 			WHERE j.state IN ('completed','failed','canceled') ORDER BY j.updated_at DESC LIMIT 20`)
 			.all<ManagedRow>(),
 	]);
@@ -691,7 +779,7 @@ management.openapi(setPriority, async (c) => {
 	const db = c.env.JOB_DB!,
 		id = c.req.valid("param").id;
 	const existing = await getManaged(db, id);
-	if (!existing) return c.json({ error: { code: "NOT_FOUND", message: "Job not found" } }, 404);
+	if (!existing || existing.account_upload) return c.json(jobNotFound, 404, noStore);
 	if (existing.state !== "queued")
 		return c.json(
 			{ error: { code: "NOT_QUEUED", message: "Only queued jobs can be prioritized" } },
@@ -727,17 +815,20 @@ internal.openapi(claim, async (c) => {
 		);
 	const db = c.env.JOB_DB!,
 		timestamp = now();
-	const { expressive, mandarin, documents, english, job_id } = c.req.valid("json");
+	const { expressive, mandarin, documents, user_documents, english, job_id } = c.req.valid("json");
 	await db
 		.prepare(`UPDATE generation_jobs SET state='failed',stage='failed',error_code='LEASE_EXHAUSTED',lease_token=NULL,lease_until=NULL,updated_at=?
 		WHERE state='running' AND lease_until<? AND attempts>=3`)
 		.bind(timestamp, timestamp)
 		.run();
 	const candidate = await db
-		.prepare(`SELECT j.id,j.state FROM generation_jobs j JOIN source_books b ON b.source_id=j.source_id
+		.prepare(`SELECT j.id,j.state,u.user_id FROM generation_jobs j JOIN source_books b ON b.source_id=j.source_id
+		LEFT JOIN owner_uploads u ON u.source_id=j.source_id
 		WHERE (j.state='queued' OR (j.state='running' AND j.lease_until<? AND j.attempts<3))
 		AND (j.mode='standard' OR ?=1) AND (b.language='en' OR ?=1)
-		AND (j.source_id NOT LIKE 'ownerupload:%' OR ?=1)
+		AND (j.source_id NOT LIKE 'ownerupload:%' OR CASE WHEN u.user_id IS NULL THEN ? ELSE ? END = 1)
+		AND (j.state='queued' OR u.user_id IS NULL OR
+			(SELECT COUNT(*) FROM generation_starts WHERE user_id=u.user_id AND day=?) < ${USER_DAILY_STARTS})
 		AND (j.mode='expressive' OR b.language<>'en' OR ?=1)
 		AND (? IS NULL OR j.id=?)
 		ORDER BY CASE WHEN j.state='queued' THEN 0 ELSE 1 END,j.priority DESC,j.created_at LIMIT 1`)
@@ -746,11 +837,13 @@ internal.openapi(claim, async (c) => {
 			expressive ? 1 : 0,
 			mandarin ? 1 : 0,
 			documents ? 1 : 0,
+			user_documents ? 1 : 0,
+			timestamp.slice(0, 10),
 			english ? 1 : 0,
 			job_id ?? null,
 			job_id ?? null,
 		)
-		.first<{ id: string; state: string }>();
+		.first<{ id: string; state: string; user_id: string | null }>();
 	if (!candidate) return c.json({ job: null }, 200, noStore);
 	const lease = crypto.randomUUID(),
 		expiry = new Date(Date.now() + 120000).toISOString(),
@@ -763,6 +856,7 @@ internal.openapi(claim, async (c) => {
 				timestamp,
 				"EXISTS(SELECT 1 FROM generation_jobs WHERE id=? AND state='running' AND lease_until<? AND attempts<3)",
 				[candidate.id, timestamp],
+				candidate.user_id,
 			),
 			db
 				.prepare(`UPDATE generation_jobs SET state='running',stage='download',attempts=attempts+1,start_id=?,lease_token=?,lease_until=?,updated_at=?
@@ -889,7 +983,16 @@ internal.openapi(finish, async (c) => {
 		current.lease_until <= now()
 	)
 		return c.json({ error: { code: "LEASE_LOST", message: "Lease expired" } }, 409);
-	if (body.success) {
+	const upload = await getAccountUpload(db, row.source_id);
+	if (body.success && upload) {
+		if (body.author_slug !== "user-book" || body.title_slug !== upload.id)
+			return c.json(
+				{
+					error: { code: "WRONG_EDITION", message: "Published book does not match source edition" },
+				},
+				409,
+			);
+	} else if (body.success) {
 		const source = await db
 			.prepare("SELECT title,author FROM source_books WHERE source_id=?")
 			.bind(row.source_id)
@@ -910,7 +1013,7 @@ internal.openapi(finish, async (c) => {
 		body.success &&
 		(!body.author_slug ||
 			!body.title_slug ||
-			!(await verifyPublished(c.env, row, body.author_slug, body.title_slug)))
+			!(await verifyPublished(c.env, row, body.author_slug, body.title_slug, !!upload)))
 	)
 		return c.json(
 			{ error: { code: "NOT_PUBLISHED", message: "Build is not fully published" } },
@@ -918,35 +1021,59 @@ internal.openapi(finish, async (c) => {
 		);
 	const timestamp = now(),
 		state = body.success ? "completed" : "failed";
-	if (body.success && !(await syncPublishedBook(c.env, body.author_slug!, body.title_slug!)))
+	if (
+		body.success &&
+		!upload &&
+		!(await syncPublishedBook(c.env, body.author_slug!, body.title_slug!))
+	)
 		return c.json(
 			{
 				error: { code: "NOT_PUBLISHED", message: "Book could not be added to the published index" },
 			},
 			409,
 		);
-	const update = await db
+	const complete = db
 		.prepare(`UPDATE generation_jobs SET state=?,stage=?,author_slug=?,title_slug=?,error_code=?,lease_token=NULL,lease_until=NULL,updated_at=?
 		WHERE id=? AND state='running' AND lease_token=? AND lease_until>?`)
 		.bind(
 			state,
 			state,
-			body.author_slug ?? null,
-			body.title_slug ?? null,
+			upload && !body.success ? null : (body.author_slug ?? null),
+			upload && !body.success ? null : (body.title_slug ?? null),
 			body.success ? null : (body.error_code ?? "PIPELINE_FAILED"),
 			timestamp,
 			id,
 			body.lease_token,
 			timestamp,
-		)
-		.run();
+		);
+	const update =
+		body.success && upload
+			? (
+					await db.batch([
+						complete,
+						db
+							.prepare(`UPDATE source_books SET author_slug=?,title_slug=? WHERE source_id=? AND EXISTS (
+					SELECT 1 FROM generation_jobs WHERE id=? AND state='completed' AND updated_at=?
+				)`)
+							.bind(body.author_slug!, body.title_slug!, row.source_id, id, timestamp),
+					])
+				)[0]
+			: await complete.run();
 	if (!update.meta.changes)
 		return c.json({ error: { code: "LEASE_LOST", message: "Lease expired" } }, 409);
-	if (body.success)
+	if (body.success && !upload)
 		await db
 			.prepare("UPDATE source_books SET author_slug=?,title_slug=? WHERE source_id=?")
 			.bind(body.author_slug!, body.title_slug!, row.source_id)
 			.run();
-	return c.json(publicJob((await get(db, id))!), 200, noStore);
+	if (body.success && upload?.visibility === "public") {
+		try {
+			if (!(await syncPublishedBook(c.env, body.author_slug!, body.title_slug!)))
+				console.warn("Completed document catalog sync needs reconciliation");
+		} catch {
+			console.warn("Completed document catalog sync needs reconciliation");
+		}
+	}
+	return c.json(publicJob((await get(db, id))!, !!upload), 200, upload ? privateNoStore : noStore);
 });
 export { owner, management, internal };

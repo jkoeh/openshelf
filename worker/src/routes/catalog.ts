@@ -5,7 +5,11 @@ import { SlugSchema } from "../schemas/params";
 import type { Env } from "../types";
 import { credentialStatus, noStore } from "../utils/job-auth";
 import { createOpenAPIApp } from "../utils/openapi-app";
-import { reconcilePublishedBooks, syncPublishedBook } from "../utils/published-catalog";
+import {
+	catalogVisibility,
+	reconcilePublishedBooks,
+	syncPublishedBook,
+} from "../utils/published-catalog";
 import { canonicalSearch } from "../utils/source-search";
 
 const CatalogBookSchema = z
@@ -146,6 +150,7 @@ app.openapi(route, async (c) => {
 		Math.max(1, Math.floor(Number(limitStr) || CATALOG_PAGE_SIZE_DEFAULT)),
 	);
 	const clauses = [
+		catalogVisibility,
 		"NOT EXISTS(SELECT 1 FROM book_deletions d WHERE d.author_slug=b.author_slug AND d.title_slug=b.title_slug)",
 	];
 	const values: string[] = [];

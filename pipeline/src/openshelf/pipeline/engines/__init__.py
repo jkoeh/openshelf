@@ -30,11 +30,14 @@ def create_engine(name: str | None = None, **kwargs) -> TTSEngine:
     raise ValueError(f"Unsupported TTS engine: {name}")
 
 
-def create_aligner(engine: TTSEngine, device: str = "cpu", language: str = "en") -> WordAligner:
+def create_aligner(engine: TTSEngine, device: str = "cpu", language: str = "en",
+                   scratch_dir: str | None = None) -> WordAligner:
     if engine.post_processing_config().needs_forced_alignment:
         try:
             from openshelf.pipeline.word_aligner_protocol import WhisperXAligner
         except ImportError:
+            if scratch_dir is not None:
+                raise
             return NullAligner()
-        return WhisperXAligner(device=device, language=language)
+        return WhisperXAligner(device=device, language=language, scratch_dir=scratch_dir)
     return NullAligner()

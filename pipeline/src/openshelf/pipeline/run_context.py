@@ -29,6 +29,7 @@ _MATCH_FIELDS = (
     "language",
     "sections",
     "engine_settings",
+    "user_upload_id",
 )
 
 
@@ -56,9 +57,10 @@ class RunContext:
     new_voice_direction: bool = False
     engine_settings: dict[str, Any] = field(default_factory=dict)
     version: int = RUN_CONTEXT_VERSION
+    user_upload_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        values = {
             "version": self.version,
             "build": self.build,
             "pipeline_version": self.pipeline_version,
@@ -78,6 +80,9 @@ class RunContext:
             "sections": list(self.sections),
             "engine_settings": dict(self.engine_settings),
         }
+        if self.user_upload_id is not None:
+            values["user_upload_id"] = self.user_upload_id
+        return values
 
 
 def validate_build_id(build_id: str) -> str:
@@ -117,6 +122,7 @@ def make_run_context(
     sections: list[int],
     new_voice_direction: bool = False,
     engine_settings: dict[str, Any] | None = None,
+    user_upload_id: str | None = None,
 ) -> RunContext:
     return RunContext(
         build=validate_build_id(build),
@@ -136,6 +142,7 @@ def make_run_context(
         language=language,
         sections=sorted(sections),
         engine_settings=dict(engine_settings or {}),
+        user_upload_id=user_upload_id,
     )
 
 

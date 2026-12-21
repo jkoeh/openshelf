@@ -17,9 +17,10 @@ class WhisperXAligner:
     """Align one synthesized segment and return segment-relative timestamps."""
     supports_context_trim = True
 
-    def __init__(self, device: str = "cpu", language: str = "en"):
+    def __init__(self, device: str = "cpu", language: str = "en", scratch_dir: str | None = None):
         self.device = device
         self.language = language
+        self.scratch_dir = scratch_dir
 
     def align(
         self,
@@ -41,7 +42,7 @@ class WhisperXAligner:
             import soundfile as sf
             from openshelf.pipeline.word_aligner import align_chapter
 
-            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+            with tempfile.NamedTemporaryFile(suffix=".wav", dir=self.scratch_dir, delete=False) as tmp:
                 tmp_path = tmp.name
             sf.write(tmp_path, audio, sample_rate)
             entries = align_chapter(

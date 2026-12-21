@@ -20,6 +20,9 @@ describe("Google admin identity", () => {
 				.sign(privateKey);
 		expect(await verifyGoogleIdToken(await token(), clientId, keys)).toBe(true);
 		expect(
+			await verifyGoogleIdToken(await token({ nonce: "browser-challenge" }), clientId, keys),
+		).toBe(false);
+		expect(
 			await verifyGoogleIdToken(await token({ email: "other@gmail.com" }), clientId, keys),
 		).toBe(false);
 		expect(await verifyGoogleIdToken(await token({ email_verified: false }), clientId, keys)).toBe(

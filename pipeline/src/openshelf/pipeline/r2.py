@@ -36,6 +36,10 @@ from openshelf.pipeline import r2_keys
 logger = logging.getLogger(__name__)
 
 
+def _cache_control(author_slug: str, default: str) -> str:
+    return "private, no-store" if author_slug == r2_keys.USER_BOOKS_DIRECTORY else default
+
+
 # ---------------------------------------------------------------------------
 # Client + helpers
 # ---------------------------------------------------------------------------
@@ -126,7 +130,7 @@ def upload_rendition_build(
             key,
             ExtraArgs={
                 "ContentType": "audio/mp4",
-                "CacheControl": R2_CACHE_CONTROL_IMMUTABLE,
+                "CacheControl": _cache_control(author_slug, R2_CACHE_CONTROL_IMMUTABLE),
                 "ContentDisposition": "inline",
             },
         )
@@ -154,7 +158,7 @@ def upload_rendition_build(
             key,
             ExtraArgs={
                 "ContentType": "application/json",
-                "CacheControl": R2_CACHE_CONTROL_IMMUTABLE,
+                "CacheControl": _cache_control(author_slug, R2_CACHE_CONTROL_IMMUTABLE),
             },
         )
         logger.info("Uploaded: %s", key)
@@ -168,7 +172,7 @@ def upload_rendition_build(
         cd_key,
         ExtraArgs={
             "ContentType": "application/json",
-            "CacheControl": R2_CACHE_CONTROL_IMMUTABLE,
+            "CacheControl": _cache_control(author_slug, R2_CACHE_CONTROL_IMMUTABLE),
         },
     )
     logger.info("Uploaded: %s", cd_key)
@@ -183,7 +187,7 @@ def upload_rendition_build(
             registry_key,
             ExtraArgs={
                 "ContentType": "application/json",
-                "CacheControl": R2_CACHE_CONTROL_IMMUTABLE,
+                "CacheControl": _cache_control(author_slug, R2_CACHE_CONTROL_IMMUTABLE),
             },
         )
         logger.info("Uploaded: %s", registry_key)
@@ -197,7 +201,7 @@ def upload_rendition_build(
             direction_key,
             ExtraArgs={
                 "ContentType": "application/json",
-                "CacheControl": R2_CACHE_CONTROL_IMMUTABLE,
+                "CacheControl": _cache_control(author_slug, R2_CACHE_CONTROL_IMMUTABLE),
             },
         )
         logger.info("Uploaded: %s", direction_key)
@@ -211,7 +215,7 @@ def upload_rendition_build(
             run_key,
             ExtraArgs={
                 "ContentType": "application/json",
-                "CacheControl": R2_CACHE_CONTROL_IMMUTABLE,
+                "CacheControl": _cache_control(author_slug, R2_CACHE_CONTROL_IMMUTABLE),
             },
         )
         logger.info("Uploaded: %s", run_key)
@@ -224,7 +228,7 @@ def upload_rendition_build(
         manifest_key,
         ExtraArgs={
             "ContentType": "application/json",
-            "CacheControl": R2_CACHE_CONTROL_IMMUTABLE,
+            "CacheControl": _cache_control(author_slug, R2_CACHE_CONTROL_IMMUTABLE),
         },
     )
     logger.info("Uploaded: %s", manifest_key)
@@ -289,7 +293,7 @@ def upload_book_manifest(
         key,
         ExtraArgs={
             "ContentType": "application/json",
-            "CacheControl": R2_CACHE_CONTROL_MANIFEST,
+            "CacheControl": _cache_control(author_slug, R2_CACHE_CONTROL_MANIFEST),
         },
     )
     logger.info("Uploaded book manifest: %s", key)
@@ -323,7 +327,7 @@ def upload_cover(
         key,
         ExtraArgs={
             "ContentType": content_type,
-            "CacheControl": R2_CACHE_CONTROL_IMMUTABLE,
+            "CacheControl": _cache_control(author_slug, R2_CACHE_CONTROL_IMMUTABLE),
         },
     )
     logger.info("Uploaded: %s", key)
@@ -351,7 +355,7 @@ def upload_epub(
         key,
         ExtraArgs={
             "ContentType": "application/epub+zip",
-            "CacheControl": R2_CACHE_CONTROL_IMMUTABLE,
+            "CacheControl": _cache_control(author_slug, R2_CACHE_CONTROL_IMMUTABLE),
         },
     )
     logger.info("Uploaded: %s", key)

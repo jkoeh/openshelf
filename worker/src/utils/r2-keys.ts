@@ -1,6 +1,11 @@
 import { R2_PREFIX_BOOKS } from "../constants";
 
+export function isUserBook(author: string, title: string) {
+	return author === "user-book" && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(title);
+}
+
 function bookPrefix(author: string, title: string): string {
+	if (isUserBook(author, title)) return `user-books/${title}`;
 	return `${R2_PREFIX_BOOKS}/${author}/${title}`;
 }
 

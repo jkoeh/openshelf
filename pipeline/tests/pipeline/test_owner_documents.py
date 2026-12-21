@@ -148,6 +148,66 @@ class OwnerDocumentTests(unittest.TestCase):
         root.terminate.assert_called_once(); descendant.terminate.assert_called_once()
         descendant.kill.assert_called_once(); child.wait.assert_called_once_with(timeout=20)
 
+    def test_account_documents_verify_leased_original_and_store_reading_before_narration(self):
+        from openshelf.pipeline import job_consumer
+        from openshelf.pipeline.owner_documents import validate_owner_epub
+
+        data = "First paragraph.\n\nSecond paragraph.".encode()
+        original_digest = hashlib.sha256(data).hexdigest()
+        launch_process = job_consumer.subprocess.Popen
+        for upload_id, visibility, language, runtime in (
+            ("11111111-1111-4111-8111-111111111111", "private", "en", "english-python"),
+            ("22222222-2222-4222-8222-222222222222", "public", "zh", "mandarin-python"),
+        ):
+            with self.subTest(visibility=visibility), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                job = {"id": "job", "source_id": f"ownerupload:{upload_id}", "lease_token": "active-lease",
+                       "build_id": "0123456789abcdef", "title": "Personal notes", "author": "Writer",
+                       "language": language, "provenance": {
+                           "upload_id": upload_id, "format": "txt", "user_upload": True, "sha256": original_digest,
+                           "visibility": visibility, "rights_acknowledged": True,
+                           "public_publication_acknowledged": visibility == "public",
+                       }}
+                api = MagicMock(base="https://example.com/api/v1", token="processor-token")
+                api.download_owner_document.return_value = data
+                reading = root / "download" / ".user-books" / upload_id / "book.epub"
+
+                def launch(command, **kwargs):
+                    if command[2] == "openshelf.pipeline.owner_documents":
+                        return launch_process(command, **kwargs)
+                    api.upload_document_reading.assert_called_once_with(upload_id, reading, lease_token="active-lease")
+                    self.assertEqual(command[0], runtime)
+                    self.assertEqual(command[2:4], ["openshelf.pipeline.dag.cli", "run"])
+                    self.assertEqual(command[command.index("--user-upload-id") + 1], upload_id)
+                    self.assertEqual(command[command.index("--performance-direction") + 1], "off")
+                    self.assertEqual(kwargs["stdout"], job_consumer.subprocess.DEVNULL)
+                    self.assertEqual(kwargs["stderr"], job_consumer.subprocess.DEVNULL)
+                    self.assertNotIn(job["title"], command)
+                    return SimpleNamespace(returncode=0, poll=lambda: 0)
+
+                with patch.object(job_consumer.subprocess, "Popen", side_effect=launch):
+                    job_consumer.process_job(api, job, download_root=root / "download", audio_root=root / "audio",
+                                             device="cpu", english_python="english-python", mandarin_python="mandarin-python")
+                api.download_owner_document.assert_called_once_with(upload_id, lease_token="active-lease")
+                api.download_source_epub.assert_not_called()
+                validate_owner_epub(reading, job["source_id"], original_digest, title=job["title"], author=job["author"],
+                                    language=language, visibility=visibility)
+                opposite = "private" if visibility == "public" else "public"
+                with self.assertRaises(InvalidOwnerDocument):
+                    validate_owner_epub(reading, job["source_id"], original_digest, title=job["title"], author=job["author"],
+                                        language=language, visibility=opposite)
+                self.assertFalse(reading.with_suffix(".original").exists())
+                self.assertEqual(api.post.call_args.args[1], {"lease_token": "active-lease", "success": True,
+                                                              "author_slug": "user-book", "title_slug": upload_id})
+
+                job["provenance"]["public_publication_acknowledged"] = visibility != "public"
+                api.reset_mock()
+                with self.assertRaisesRegex(ValueError, "invalid account document job"):
+                    job_consumer.process_job(api, job, download_root=root / "download", audio_root=root / "audio", device="cpu")
+                api.download_owner_document.assert_not_called()
+                api.upload_document_reading.assert_not_called()
+                self.assertEqual(api.post.call_args.args[1]["success"], False)
+
     def test_extraction_timeout_stops_entire_tree_and_removes_temporary_files(self):
         from openshelf.pipeline import job_consumer
         import subprocess
@@ -183,6 +243,7 @@ class OwnerDocumentTests(unittest.TestCase):
         capabilities = api.post.call_args.args[1]
         self.assertFalse(capabilities["english"])
         self.assertTrue(capabilities["mandarin"])
+        self.assertTrue(capabilities["user_documents"])
 
 
 if __name__ == "__main__": unittest.main()

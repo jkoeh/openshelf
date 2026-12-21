@@ -69,10 +69,34 @@ requests. The expressive job uses Chatterbox `af_heart` and batched OpenAI
 emotion direction on the PC. It has no public API option for arbitrary prompts,
 models, or voices, and both modes share the same daily and queue caps. The local
 owner token remains available for CLI administration.
-The browser verifies sign-in through `GET /api/v1/admin/me` before showing
-admin controls; it keeps the Google ID token in memory only. Owner controls
-opens a responsive modal with Google sign-in, loading/error feedback, and
-sign-out. Successful sign-in closes the modal and enables job actions in search.
+### My books
+
+Sign in with Google on the web and select **Import document**. Select a
+text-based PDF, DOCX, UTF-8 TXT or paste text (16 MiB maximum). Choose
+English or Mandarin. **Private** limits reading and listening to your
+account. **Public** shares the completed book with everyone, including
+downloads, and requires distribution permission. The choice applies to
+this upload and cannot be changed after submission. Previously published
+books remain public.
+
+Each account can save 10 imports in a rolling 24-hour period and store up
+to 256 MiB of originals. Generation allows three starts per UTC day per
+account. Retries and lease recovery also count toward that limit.
+
+The processing PC can read the original document. This service does not
+provide end-to-end encryption. Readers never receive the original. The
+creator can read a validated EPUB in **My books** while the audio is being
+generated. With the PC offline, queued jobs wait and existing books still
+play. If queueing fails, retry from the saved upload. Account jobs use local
+standard narration. Public catalog management remains a separate admin role.
+
+Google credentials are verified once per login by the existing Worker.
+D1 stores account, session and ownership records. The browser sends an
+HttpOnly cookie to the same origin, including on audio seeks. Only completed
+public uploads and legacy publications appear in the public catalog.
+Keep R2 private, including its development URL and any custom domain. Serve
+files through the Worker only. Never enable a cache rule that bypasses
+the Worker or ignores private, no-store on account responses.
 
 ## Development
 
@@ -142,7 +166,7 @@ ready. Text remains available if the PC is offline or generation fails or hits
 queue/start limits. Book detail offers Read now; the annotated EPUB API remains available.
 
 Generation accepts verified indexed Gutenberg, Standard Ebooks and Wikisource
-editions, plus owner-only document uploads. Standard English jobs use Kokoro
+editions, plus account and legacy owner uploads. Standard English jobs use Kokoro
 `af_heart`; Mandarin jobs use Qwen Serena. Owner-only expressive jobs use Chatterbox `af_heart` and OpenAI
 emotion direction. The PC pulls work over outbound HTTPS; no inbound port is needed.
 Production uses `openshelf-jobs` D1 and the `openshelf` R2 bucket. Staging uses
@@ -179,8 +203,8 @@ Pages project's production and preview build environment variables, then
 rebuild the deployment; setting it only in a local shell does not configure
 the published site. The Worker and client must use the same Web client ID,
 and every origin where sign-in is used must be an authorized JavaScript origin
-in that Google OAuth client. Verify the deployed Owner controls modal displays
-the Google button and that the owner account passes `/api/v1/admin/me`.
+in that Google OAuth client. Verify the deployed account modal displays
+the Google button and the owner account has administrative controls.
 Apply all Worker D1 migrations before deploying the matching Worker; the latest
 job lookup index keeps autocomplete bounded as job history grows.
 Owner controls are also available on book detail pages. Verified owners can
@@ -376,16 +400,24 @@ The production Worker reads `worker/wrangler.toml`, where `[env.production]` dep
 - Production branch: `main`
 - Build command: `npm run build:web`
 - Output directory: `dist`
-- Set the Pages production build variable `EXPO_PUBLIC_API_BASE=https://openshelf-api.johnkoeh.workers.dev/api/v1`.
-- Set the Pages preview build variable `EXPO_PUBLIC_API_BASE=https://openshelf-api-staging.johnkoeh.workers.dev/api/v1`.
-  Each environment also needs the public Google client ID above. A Pages build
-  fails when its API base is missing, instead of publishing a localhost client.
+- Set `EXPO_PUBLIC_API_BASE=/api/v1` for authenticated web builds. The
+  production Worker route on `openshelf.johannkoeh.io/api/v1/*` handles
+  requests on the same host as Pages. Use a dedicated staging hostname with
+  its own route to the staging Worker and an authorized Google origin for
+  authenticated previews. Cross-origin API overrides are for public access.
+- Before rollout, apply D1 migrations through 0013 to staging, update the PC
+  consumer and Worker, then publish the client. Repeat for production after
+  staging checks. Keep the existing workers.dev endpoint for the PC and
+  credential-free public API. Confirm R2 has no public access, then check
+  a private import from two accounts and a guest, including direct EPUB
+  downloads and Range requests. Legacy uploads remain in the administrator's
+  history. No existing uploads are assigned to the first user who signs in.
 - Owner login build variable: `EXPO_PUBLIC_GOOGLE_CLIENT_ID` (the same public
   Google OAuth Web client ID configured as the Worker's `GOOGLE_CLIENT_ID`).
 
 ```bash
 cd client
-EXPO_PUBLIC_API_BASE=https://openshelf-api.johnkoeh.workers.dev/api/v1 npm run build:web
+EXPO_PUBLIC_API_BASE=/api/v1 npm run build:web
 npx wrangler pages deploy dist --project-name openshelf --branch main
 ```
 

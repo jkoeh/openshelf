@@ -1,0 +1,376 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OpenShelf · Private and public books</title>
+<style>
+* { box-sizing:border-box }
+:root { --ink:#10213e; --muted:#52647c; --line:#d8dfe8; --blue:#225cb7; --green:#14644e; --tint:#edf4ff }
+body { margin:0; color:var(--ink); background:#fbfaf7; font:15px/1.5 "Segoe UI",sans-serif }
+main { max-width:1250px; margin:auto; padding:0 36px 32px }
+header,nav,.row,.brand,.actions,.doc,.step,.split { display:flex; align-items:center; gap:12px }
+header,.row,.split { justify-content:space-between }
+header { border-bottom:1px solid var(--line); padding:18px 0 }
+.brand { font-size:22px; font-weight:750; letter-spacing:-.8px }
+.brand svg { width:31px; height:31px; color:var(--blue) }
+svg { width:21px; height:21px; stroke:currentColor; stroke-width:1.75; fill:none; stroke-linecap:round; stroke-linejoin:round; flex:none }
+nav { gap:5px; background:#e9edf3; padding:4px; border-radius:10px }
+button,input,select { font:inherit; color:inherit }
+button { cursor:pointer; border:none; border-radius:7px; background:transparent; font-weight:600; padding:9px 15px }
+button:hover { filter:brightness(.94); text-decoration:underline }
+nav button { color:var(--muted); padding:7px 18px; font-size:14px }
+nav button[aria-pressed=true] { background:white; color:var(--blue); box-shadow:0 1px 4px #10213e15 }
+h1,h2,h3,p { margin:0 }
+h1,h2 { font: bold 39px/1.18 Georgia,serif; letter-spacing:-1.1px }
+h2 { font-size:26px; letter-spacing:-.6px }
+h3 { font-size:17px; line-height:1.35 }
+p,small { color:var(--muted) }
+.lead { margin:30px 0 26px }
+.lead p { font-size:16px; margin-top:6px }
+.kicker { color:var(--blue); text-transform:uppercase; font-weight:700; letter-spacing:1.7px; font-size:11px }
+.screens { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:22px }
+.frame { display:flex; flex-direction:column; gap:10px }
+.screen,.box { background:white; border:1px solid var(--line); border-radius:15px; padding:22px }
+.screen { display:flex; flex-direction:column; gap:16px; flex:1; box-shadow:0 4px 12px #10213e06 }
+label { display:block; font-size:13px; font-weight:600 }
+input:not([type]),select { display:block; width:100%; margin-top:5px; background:white; border:1px solid #c7d2df; padding:10px; border-radius:7px; font-size:14px; font-weight:400 }
+.primary,.secondary { display:flex; align-items:center; justify-content:center; gap:9px; background:var(--blue); color:white; padding:12px; border-radius:8px; font-weight:600 }
+.secondary { background:white; color:var(--blue); border:1px solid #b6c9e4 }
+.link { font-size:14px; font-weight:600; color:var(--blue); text-align:center }
+.doc { background:#f5f8fc; padding:12px; border-radius:9px; font-size:14px; overflow-wrap:anywhere }
+.doc svg { width:30px; height:34px; color:var(--blue) }
+.doc small,.step small { display:block; font-size:13px }
+.check { display:flex; align-items:flex-start; gap:9px; font-weight:400; font-size:14px }
+input[type=checkbox] { width:18px; height:18px; flex:none; accent-color:var(--blue); margin:2px 0 0 }
+.push { margin-top:auto }
+.steps { display:grid; gap:0 }
+.step { position:relative; align-items:flex-start; padding-bottom:25px }
+.step:not(:last-child):before { content:""; position:absolute; top:28px; bottom:0; left:13px; width:2px; background:var(--line) }
+.step i { width:28px; height:28px; font-style:normal; border:1px solid var(--line); border-radius:50%; display:grid; place-items:center; font-weight:bold; font-size:13px; flex:none }
+.done i,.tag { background:#e5f5ed; color:var(--green); border-color:transparent }
+.now i { border:2px solid var(--blue); color:var(--blue) }
+.now strong { color:var(--blue) }
+.tag { display:inline-flex; align-items:center; gap:6px; font-size:12px; font-weight:700; border-radius:20px; padding:4px 10px }
+.tag svg { width:15px; height:15px }
+.note { padding:13px 15px; background:var(--tint); color:#284a7c; font-size:14px; border-radius:8px }
+.cover { width:120px; aspect-ratio:3/4; margin:4px auto 0; background:#203f66; color:white; border-radius:3px 8px 8px 3px; box-shadow:3px 5px 9px #10213e22,inset 6px 0 #ffffff14; display:grid; place-content:center }
+.cover svg { width:80px; height:80px; stroke-width:1.3 }
+.center { text-align:center; overflow-wrap:anywhere }
+.center h3 { font: bold 22px/1.25 Georgia,serif; margin-bottom:4px }
+.fine { font-size:13px }
+.foot { padding:18px 0 0; font-size:13px; border-top:1px solid var(--line); margin-top:22px }
+.foot strong { color:var(--ink) }
+.inline { display:flex; align-items:center; flex-wrap:wrap; gap:6px }
+.inline select { width:auto; margin:0; padding:8px 10px; font-weight:600 }
+.warning { color:#85440a; background:#fff3df }
+.problem { display:grid; gap:14px }
+[hidden] { display:none!important }
+.lane { display:grid; grid-template-columns:145px 1fr 28px 1fr; gap:14px; align-items:center; padding:18px 0; border-top:1px solid var(--line) }
+.lane .box { padding:16px 18px; border-radius:10px; align-self:stretch }
+.lane p { margin-top:4px; font-size:14px }
+.lane .new { background:var(--tint); border-color:#9bb9e6 }
+.lane .new h3 { color:#194f9e }
+.arrow { font-size:23px; text-align:center; color:var(--muted) }
+.under { display:grid; grid-template-columns:1fr 1fr; gap:24px; margin-top:16px }
+.under p { margin-top:6px; font-size:14px }
+code { font:13px/1.4 Consolas,monospace; overflow-wrap:anywhere }
+@media(max-width:960px) {
+  main { padding:0 16px 24px }
+  .screens { gap:12px }
+  .screen { padding:15px }
+  .lead { align-items:flex-start; flex-direction:column }
+  .lane { grid-template-columns:105px 1fr 20px 1fr; gap:8px }
+}
+@media(max-width:760px) {
+  main { max-width:530px }
+  header { flex-wrap:wrap; gap:12px }
+  nav { width:100% } nav button { flex:1; padding:7px }
+  .screens,.under,.lane { grid-template-columns:1fr; gap:12px }
+  .screens { gap:24px } .screen { padding:20px }
+  h1 { font-size:32px } .lead { margin:24px 0 }
+  .arrow { transform:rotate(90deg); line-height:1 }
+}
+@media print {
+  main { padding:0 } nav,.inline { display:none }
+  #architecture { display:block!important; break-before:page }
+  .screens { grid-template-columns:repeat(3,1fr) }
+  .screen { padding:14px } * { print-color-adjust:exact }
+}
+fieldset { border:0; margin:0; padding:0; min-width:0 }
+legend { padding:0 0 6px; font-size:13px; font-weight:600 }
+.modes { display:grid; grid-template-columns:1fr 1fr; gap:8px }
+.modes label { display:flex; align-items:center; justify-content:center; border:1px solid var(--line); border-radius:8px; gap:7px; padding:10px 6px; cursor:pointer }
+.modes label:has(:checked) { border-color:var(--blue); background:var(--tint); color:var(--blue) }
+.modes input { margin:0; accent-color:var(--blue) }
+.modes svg { width:17px; height:17px }
+#access { margin-top:7px; min-height:40px }
+.screen { gap:14px }
+.restricted { background:var(--tint); color:var(--blue) }
+.audience { display:grid; gap:9px; padding:14px 0; border-block:1px solid var(--line); font-size:14px }
+.audience .row { flex-wrap:wrap; gap:4px }
+.audience b { color:var(--green); font-size:13px }
+.audience b.denied { color:var(--muted) }
+.shelf { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:20px }
+.shelf article { display:grid; gap:16px; align-content:start }
+.shelf .doc { align-items:flex-start; padding:16px }
+.shelf .doc div { min-width:0 }
+.shelf .doc b { display:block; margin-top:6px; font-size:13px; color:var(--blue) }
+.shelf .doc strong { font: bold 19px/1.4 Georgia,serif }
+@media(max-width:760px){.shelf{grid-template-columns:1fr} nav button{font-size:13px;padding:7px 3px}}
+.sign { display:flex; align-items:center; gap:16px; margin-bottom:23px; padding:13px 16px; border:1px solid var(--line); background:white; border-radius:12px; flex-wrap:wrap }
+.sign b { font-size:14px }
+.sign p { font-size:14px; flex:1 1 240px }
+.sign .secondary { padding:7px 15px; font-size:14px }
+.sign svg { color:var(--blue); width:18px }
+.screen .cover { width:102px }
+details { padding-block:16px; border-top:1px solid var(--line) }
+summary { cursor:pointer; font-weight:600 }
+details p { margin:9px 0 0; font-size:14px }
+a { color:var(--blue) }
+@media(max-width:760px){.sign{gap:9px}.screen .cover{width:115px}}
+</style>
+<svg style="position:absolute;width:0;height:0" aria-hidden="true">
+ <symbol id="logo" viewBox="0 0 32 32"><path d="M3 6v20M8 10v12M13 3v26M18 7v18M23 5l6 21" stroke-width="3"/></symbol>
+ <symbol id="lock" viewBox="0 0 24 24"><rect x="4" y="10" width="16" height="12" rx="3"/><path d="M7 10V7a5 5 0 0 1 10 0v3m-5 5v2"/></symbol>
+ <symbol id="globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><ellipse cx="12" cy="12" rx="4.5" ry="10"/><path d="M2 12h20"/></symbol>
+ <symbol id="file" viewBox="0 0 24 24"><path d="M5 2h9l5 5v15H5z M14 2v6h5 M9 12h6m-6 4h5"/></symbol>
+ <symbol id="listen" viewBox="0 0 24 24"><path d="M3 17v-5a9 9 0 0 1 18 0v5 M3 14h4v7H5a2 2 0 0 1-2-2z M21 14h-4v7h2a2 2 0 0 0 2-2z"/></symbol>
+ <symbol id="download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5"/></symbol>
+ <symbol id="check" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6" stroke-width="3"/></symbol>
+</svg>
+<main>
+ <header>
+  <div class="brand"><svg aria-hidden="true"><use href="#logo"/></svg> OpenShelf</div>
+  <nav aria-label="Design views">
+   <button aria-pressed="true" data-view="wireframe">Wireframe</button>
+   <button aria-pressed="false" data-view="library">Library</button>
+   <button aria-pressed="false" data-view="architecture">Architecture</button>
+  </nav>
+ </header>
+ <section id="wireframe">
+  <div class="lead split">
+   <div><h1>Who can open this book?</h1>
+   <p>New uploads start private. Select <b>Public</b> to share the finished book with everyone.</p></div>
+   <label class="inline">Preview
+    <select id="scenario"><option value="normal">Successful import</option><option value="full">Queue full</option><option value="scan">Scanned PDF</option><option value="failure">Audio failed</option></select>
+   </label>
+  </div>
+  <div class="sign"><span class="secondary">Sign in with Google</span><p>Anyone can browse, read and listen to public books. Sign in to import a document or open <b>My books</b>.</p><b>My books &nbsp; → &nbsp; + Import document</b></div>
+  <div class="screens">
+   <div class="frame">
+    <div class="kicker">01 &nbsp; / &nbsp; Review file</div>
+    <div class="screen">
+     <h2>Import document</h2>
+     <div class="doc"><svg aria-hidden="true"><use href="#file"/></svg><div><strong id="filename">A Winter Crossing.docx</strong><small id="filemeta">Word document · 84 KB</small></div></div>
+     <label>Book title<input id="title" value="A Winter Crossing" maxlength="300"></label>
+     <label>Author<input id="author" value="Lena Chen" maxlength="200"></label>
+     <label>Narration language<select id="lang"><option>English · Heart</option><option>Mandarin · Serena</option></select></label>
+     <fieldset><legend>Who can read and listen?</legend>
+      <div class="modes">
+       <label><input type="radio" name="visibility" value="private" id="private" checked><svg aria-hidden="true"><use href="#lock"/></svg>Private</label>
+       <label><input type="radio" name="visibility" value="public" id="public"><svg aria-hidden="true"><use href="#globe"/></svg>Public</label>
+      </div>
+      <p id="access" class="fine" aria-live="polite"></p>
+     </fieldset>
+     <label class="check"><input type="checkbox" id="rights"> <span id="agreement"></span></label>
+     <div class="push primary" id="submit">Create EPUB &amp; audiobook</div>
+    </div>
+   </div>
+   <div class="frame">
+    <div class="kicker">02 &nbsp; / &nbsp; Track progress</div>
+    <div class="screen" aria-live="polite">
+     <h2 id="state">Creating audiobook</h2>
+     <div class="doc"><svg aria-hidden="true"><use href="#file"/></svg><div><strong class="book">A Winter Crossing</strong><small class="byline">Lena Chen · English</small></div></div>
+     <div id="progress" class="steps">
+      <div class="step done"><i>✓</i><div><strong>File saved</strong><small>Private original</small></div></div>
+      <div class="step done"><i>✓</i><div><strong>EPUB created</strong><small>Text extracted and verified</small></div></div>
+      <div class="step now"><i>3</i><div><strong>Generating audio</strong><small id="narrator">Heart · English</small></div></div>
+      <div class="step"><i>4</i><div><strong id="finishStep"></strong><small>After EPUB, audio and sync checks</small></div></div>
+     </div>
+     <div class="secondary" id="readEarly">Read now</div>
+     <div id="problem" class="problem" hidden><div class="note warning" id="message"></div><p id="solution"></p></div>
+     <div class="push note" id="hint">OpenShelf’s processing PC reads your original file to create the book. Readers never receive the original. Follow progress in <b>My books</b>.</div>
+     <div class="link" id="cancel">Cancel generation</div>
+    </div>
+   </div>
+   <div class="frame">
+    <div class="kicker" id="last">03 &nbsp; / &nbsp; Open either format</div>
+    <div class="screen" id="published">
+     <div class="row"><h2>Ready</h2><span class="tag" id="badge"><svg aria-hidden="true"><use id="badgeIcon" href="#lock"/></svg><span id="status"></span></span></div>
+     <div class="cover"><svg viewBox="0 0 80 80" aria-hidden="true"><circle cx="51" cy="22" r="9"/><path d="M2 50 25 22l22 29m-13-7 24-10 20 16M2 55h76M9 61h42m7 0h13M22 67h37"/></svg></div>
+     <div class="center"><h3 class="book">A Winter Crossing</h3><p class="byline">Lena Chen · English</p></div>
+     <div class="audience" aria-live="polite">
+      <div class="row"><span>You</span><b>Read, listen &amp; manage</b></div>
+      <div class="row"><span>Other accounts</span><b class="permission"></b></div>
+      <div class="row"><span>Signed-out visitors</span><b class="permission"></b></div>
+     </div>
+     <p class="center fine" id="linkPolicy"></p>
+     <div class="primary push"><svg aria-hidden="true"><use href="#listen"/></svg>Start listening</div>
+     <div class="secondary"><svg aria-hidden="true"><use href="#download"/></svg>Download EPUB</div>
+     <div class="link" id="destination"></div>
+    </div>
+    <div class="screen" id="recovery" hidden>
+     <h2>My books</h2>
+     <div class="doc"><svg aria-hidden="true"><use href="#file"/></svg><div><strong class="book">A Winter Crossing</strong><small id="summary"></small></div></div>
+     <p id="recoveryText"></p>
+     <div class="primary" id="action"></div>
+     <div class="note push">Only you can see this import and retry it. A retry keeps your original visibility choice.</div>
+    </div>
+   </div>
+  </div>
+  <p class="foot"><strong>Design preview.</strong> Switch visibility to compare the completed book and its access rules. Change the preview menu to explore failures. Sign-in, upload and playback are illustrations. No data leaves this page. Supported inputs include text PDFs, DOCX, UTF-8 TXT and pasted text up to 16 MiB.</p>
+ </section>
+ <section id="library" hidden>
+  <div class="lead split">
+   <div><h1>What each reader sees</h1><p>Preview the same library from three perspectives after a successful import.</p></div>
+   <label class="inline">View as
+    <select id="viewer"><option value="creator">Uploader</option><option value="other">Another Google account</option><option value="guest">Signed-out visitor</option></select>
+   </label>
+  </div>
+  <div class="sign"><b>Sample upload</b>
+   <label class="inline">Visibility<select id="libraryMode"><option value="private">Private</option><option value="public">Public</option></select></label>
+   <p id="explain" aria-live="polite"></p>
+  </div>
+  <div class="shelf">
+   <article class="box">
+    <div class="row"><h2>Public catalog</h2><svg aria-hidden="true"><use href="#globe"/></svg></div>
+    <p>Available to everyone</p>
+    <div id="listedBook" class="doc" hidden><svg aria-hidden="true"><use href="#file"/></svg><div><strong class="book"></strong><small class="byline"></small><b>Read &nbsp; · &nbsp; Listen</b></div></div>
+    <div class="doc"><svg aria-hidden="true"><use href="#file"/></svg><div><strong>Persuasion</strong><small>Jane Austen · English</small><b>Read &nbsp; · &nbsp; Listen</b></div></div>
+    <div class="doc"><svg aria-hidden="true"><use href="#file"/></svg><div><strong>The Time Machine</strong><small>H. G. Wells · English</small><b>Read &nbsp; · &nbsp; Listen</b></div></div>
+   </article>
+   <article class="box">
+    <div class="row"><h2>My books</h2><span class="link" id="importLabel">+ Import document</span></div>
+    <p id="mineSubtitle">Your uploads and generation progress</p>
+    <div class="doc" id="myImport"><svg aria-hidden="true"><use id="myIcon" href="#lock"/></svg><div><strong class="book"></strong><small id="myMeta"></small><b>Read &nbsp; · &nbsp; Listen &nbsp; · &nbsp; Manage</b></div></div>
+    <div class="doc" id="otherImport" hidden><svg aria-hidden="true"><use href="#lock"/></svg><div><strong>Garden Journal</strong><small>Private · English</small><b>Read &nbsp; · &nbsp; Listen &nbsp; · &nbsp; Manage</b></div></div>
+    <div class="secondary" id="librarySignIn" hidden>Sign in with Google</div>
+   </article>
+  </div>
+  <p class="foot"><b>Preview controls</b> change the example in the wireframe. The visibility choice applies when importing a new document. This preview does not change an existing publication.</p>
+ </section>
+ <section id="architecture" hidden>
+  <div class="lead"><h1>Book access with the existing Worker</h1><p>Google verifies the account. The existing Cloudflare Worker enforces access using D1 and R2. No separate application server is needed.</p></div>
+  <div class="sign">
+   <label class="inline">Processing PC
+    <select id="processor"><option value="offline">Offline</option><option value="online">Online</option></select>
+   </label>
+   <p id="availability" aria-live="polite"></p>
+  </div>
+  <div class="lane">
+   <div class="kicker">01 &nbsp; Sign in</div>
+   <div class="box"><h3>Google Identity Services</h3><p>Keep the Google sign-in button. Allow any Google account to sign in. No password database or Drive access is needed. Guests can use the public catalog immediately.</p></div>
+   <div class="arrow">→</div>
+   <div class="box new"><h3>Worker verifies the Google ID token</h3><p>Check the signature against Google keys, issuer, audience, expiry, issued time and a single-use nonce tied to this browser. Map the Google subject (<code>sub</code>) to an internal user ID. Email is display information.</p></div>
+  </div>
+  <div class="lane">
+   <div class="kicker">02 &nbsp; Session</div>
+   <div class="box new"><h3>Issue an OpenShelf session</h3><p>Exchange the verified credential once for a random, opaque session ID. Keep its digest, user ID, expiry and revocation state in D1. Send a secure, host-only HTTP-only cookie. Discard the Google token.</p></div>
+   <div class="arrow">→</div>
+   <div class="box new"><h3>One origin for the web app and media</h3><p>Serve <code>/api/v1/*</code> on the app host. The browser can include the session on EPUB downloads and audio seeks. Reject foreign origins and require CSRF protection on changes. Never put a token in a media URL.</p></div>
+  </div>
+  <div class="lane">
+   <div class="kicker">03 &nbsp; Import</div>
+   <div class="box new"><h3>Bind each upload to its creator</h3><p>D1 records the session user, upload UUID, visibility and consent. Default to private. Require explicit distribution rights for public sharing. Only the creator can see the upload, job history and retry controls.</p></div>
+   <div class="arrow">→</div>
+   <div class="box"><h3>Reuse the leased PC job</h3><p>Save the original privately. Queue by source ID. A capable PC verifies the original, creates the EPUB, narrates with Kokoro or Qwen3 and aligns words with WhisperX. Preserve rendition and build IDs.</p></div>
+  </div>
+  <div class="lane">
+   <div class="kicker">04 &nbsp; Store</div>
+   <div class="box new"><h3>Isolate every new upload in R2</h3><p>Use <code>user-books/{uploadId}/</code> for the reading EPUB and finished outputs of both visibility modes. Keep originals separate. The existing public <code>books/</code> routes cannot address this location. Disable direct bucket access.</p></div>
+   <div class="arrow">→</div>
+   <div class="box new"><h3>Publish only by explicit policy</h3><p>Let the creator read the validated EPUB during narration. Verify the annotated EPUB, manifest, section data and audio before completion. Only completed public uploads enter public listings. Private imports stay in My books.</p></div>
+  </div>
+  <div class="lane">
+   <div class="kicker">05 &nbsp; Serve</div>
+   <div class="box new"><h3>Check access before reading R2</h3><p>Resolve the upload and requested asset in D1 for every request. Allow a ready public book or its authenticated creator. Enforce asset readiness separately. A missing or unauthorized book returns the same 404.</p></div>
+   <div class="arrow">→</div>
+   <div class="box new"><h3>Protect every path</h3><p>Apply the same check to metadata, covers, manifests, retained builds, text, EPUB, audio, HEAD and byte ranges. Treat private responses and all personalized lists as <code>private, no-store</code>. Keep legacy public caching separate.</p></div>
+  </div>
+  <details open><summary>What runs when the PC is off?</summary>
+   <p>Cloudflare Pages serves the web app. The Worker handles sign-in, imports, job requests and access checks on demand. D1 holds users, sessions, ownership and queue state. R2 holds the files. The PC makes outbound requests to claim work and upload results. Readers never connect to the PC.</p>
+   <p>The PC is required for conversion, narration and alignment. When it is offline, accepted jobs wait in the existing queue. If the queue is full, keep the saved upload available to retry. A reading EPUB already stored in R2 remains available to its creator. Consider dedicated compute only if wait times or reliability justify it.</p>
+  </details>
+  <details><summary>Session lifecycle and deployment</summary>
+   <p>The current web app calls a separate workers.dev host with wildcard CORS. Route the authenticated API through the canonical app origin and isolate preview sessions. Keep public cross-origin endpoints credential-free. Use a browser-bound one-use login challenge, an exact Origin check and CSRF token for the JavaScript credential exchange and subsequent writes.</p>
+   <p>Set <code>__Host-openshelf</code> with <code>HttpOnly, Secure, SameSite=Lax, Path=/</code> and no Domain attribute. Rotate on sign-in and privilege changes. Enforce idle and absolute expiry on the server. Revoke on sign-out and clear the cookie. Stop playback, clear in-memory user data and isolate saved reading positions and build preferences by account. Recheck identity when returning to a suspended tab. Native private playback needs a separately tested session transport.</p>
+  </details>
+  <details><summary>Storage, queue safety and processor trust</summary>
+   <p>Add D1 users keyed by unique Google subject, revocable sessions and an owner index on uploads. Tie sources, jobs and results to one upload. Never accept an owner ID from the client. Store titles and author names in the request body instead of query strings. Keep tokens, private filenames, book text and titles out of logs, public manifests, audit catalogs and the Studio queue display.</p>
+   <p>Bind processor access to the leased job, restrict output writes to that upload, and reject stale finishes. Gate new jobs on an updated processor capability. Isolate temporary files and checkpoints by upload ID. Apply per-account storage and generation limits alongside global caps. If queueing fails, reuse the saved upload. Retries and regeneration inherit its visibility. Block external LLM or TTS calls for private jobs. The processing PC and storage operator remain trusted with plaintext.</p>
+  </details>
+  <details><summary>Migration and sharing rules</summary>
+   <p>Leave existing public books, links and builds intact. Legacy uploads remain in the administrator’s history. Never infer a missing owner from the first login. Preserve existing administrative and PC credentials for their separate operational roles. Grant no blanket access to private books through the admin reader interface.</p>
+   <p>Choose visibility per new upload. A private book stays out of every public search, count, source link, catalog repair and backfill. A public book exposes finished reading and listening assets only. Originals remain restricted to processing. A later sharing change would require fresh confirmation, cache policy and catalog updates. No service can recall previously downloaded copies.</p>
+  </details>
+  <details><summary>Release checks with two Google accounts and a guest</summary>
+   <p>Import two identically titled books under different accounts. Confirm each sees only their own private item. Replay each direct link as the other account and as a guest, including audio seeks, old builds, failed jobs and downloads. Check that public links work signed out. Run catalog rebuild and retry, then repeat. Attempt to supply another owner ID, reuse a sign-in challenge or use an expired session. After logout, verify back navigation, account switching and new range requests cannot reveal private data.</p>
+  </details>
+  <p class="foot">Design references &nbsp; <a href="https://developers.google.com/identity/gsi/web/guides/verify-google-id-token">Google identity verification</a> · <a href="https://developers.google.com/identity/gsi/web/reference/js-reference#nonce">Google nonce</a> · <a href="https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html">OWASP sessions</a> · <a href="https://cheatsheetseries.owasp.org/cheatsheets/Authorization_Cheat_Sheet.html">Authorization</a> · <a href="https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html">CSRF prevention</a></p>
+ </section>
+</main>
+<script>
+const el = id => document.getElementById(id);
+document.querySelectorAll('nav button').forEach(button => button.onclick = () => {
+  document.querySelectorAll('nav button').forEach(item => {
+    item.setAttribute('aria-pressed', String(item === button));
+    el(item.dataset.view).hidden = item !== button;
+  });
+});
+const issues = {
+ full: ['Waiting for space', 'Your file is saved. The generation queue is full.', 'Try again once a slot opens. There is no need to upload the file again.', 'Saved · No job yet', 'Request generation using this saved file. If a job already exists, open its progress instead.', 'Try queueing again'],
+ scan: ['Cannot extract text', 'The PDF could not be read.', 'For a scan, run OCR first. For a protected PDF, provide an unlocked copy with selectable text.', 'Failed · Invalid document', 'Choose a corrected file and confirm publication rights again. The old upload stays private.', 'Choose another file'],
+ failure: ['Audio interrupted', 'The narration job failed before publication.', 'The saved source can be used again. An eligible retry keeps the same build and resumes from validated checkpoints.', 'Failed · Retry available', 'Retry this job when the owner PC is ready. The existing attempt limit applies.', 'Retry generation']
+};
+function update() {
+ el('availability').textContent = el('processor').value === 'offline'
+   ? 'Sign-in, uploads and playback of finished books still work. New conversions and narration wait for the PC.'
+   : 'The PC can claim queued jobs, convert documents and generate audio. Cloudflare continues to serve readers.';
+ const shared = el('public').checked;
+ const viewer = el('viewer').value;
+ el('libraryMode').value = shared ? 'public' : 'private';
+ el('listedBook').hidden = !shared;
+ el('myImport').hidden = viewer !== 'creator';
+ el('otherImport').hidden = viewer !== 'other';
+ el('librarySignIn').hidden = viewer !== 'guest';
+ el('importLabel').hidden = viewer === 'guest';
+ el('mineSubtitle').textContent = viewer === 'guest' ? 'Sign in to see your own imports.' : 'Your uploads and generation progress';
+ el('myIcon').setAttribute('href', shared ? '#globe' : '#lock');
+ el('myMeta').textContent = (shared ? 'Public' : 'Private') + ' · ' + (el('lang').selectedIndex ? 'Mandarin' : 'English');
+ el('explain').textContent = shared ? 'The finished book appears in the catalog. Only its creator can manage the import.' : viewer === 'creator' ? 'The book appears only in your own list.' : 'The book is hidden. Even with a direct link, this reader gets a generic “Book not found” response.';
+ el('access').textContent = shared ? 'Anyone can find, read, listen to and download the finished book without signing in.' : 'Only you can open the book in My books. A copied link gives nobody else access.';
+ el('agreement').textContent = shared ? 'I have distribution rights and agree to publish the EPUB and audiobook publicly.' : 'I have permission to process this document for my own use.';
+ el('submit').textContent = shared ? 'Create & publish publicly' : 'Create private book';
+ el('finishStep').textContent = shared ? 'Publish to the public catalog' : 'Save privately to My books';
+ el('badge').classList.toggle('restricted', !shared);
+ el('badgeIcon').setAttribute('href', shared ? '#globe' : '#lock');
+ el('status').textContent = shared ? 'Public' : 'Private';
+ document.querySelectorAll('.permission').forEach(node => {
+   node.textContent = shared ? 'Read & listen' : 'No access';
+   node.classList.toggle('denied', !shared);
+ });
+ el('linkPolicy').textContent = shared ? 'Anyone can share this book. Copies people download can stay with them.' : 'Hidden from public search. Sign in with the same Google account on another device to continue.';
+ el('destination').textContent = shared ? 'Copy public link' : 'Back to My books';
+ const language = el('lang').selectedIndex ? 'Mandarin' : 'English';
+ const title = el('title').value.trim(), author = el('author').value.trim();
+ document.querySelectorAll('.book').forEach(node => node.textContent = title || 'Untitled');
+ document.querySelectorAll('.byline').forEach(node => node.textContent = (author || 'Author') + ' · ' + language);
+ el('narrator').textContent = (language === 'English' ? 'Heart' : 'Serena') + ' · ' + language;
+ el('submit').style.opacity = el('rights').checked && title && author ? 1 : .52;
+ const choice = el('scenario').value, issue = issues[choice];
+ el('filename').textContent = 'A Winter Crossing.' + (choice === 'scan' ? 'pdf' : 'docx');
+ el('filemeta').textContent = choice === 'scan' ? 'PDF · 2.1 MB' : 'Word document · 84 KB';
+ ['progress','published','cancel','readEarly'].forEach(id => el(id).hidden = !!issue);
+ ['problem','recovery'].forEach(id => el(id).hidden = !issue);
+ el('last').textContent = issue ? '03  /  Recover' : '03  /  Open either format';
+ el('state').textContent = 'Creating audiobook';
+ if (issue) ['state','message','solution','summary','recoveryText','action'].forEach((id,i) => el(id).textContent = issue[i]);
+}
+document.addEventListener('input',event => {
+ if (event.target.id === 'libraryMode') el(event.target.value).checked = true;
+ if (event.target.name === 'visibility' || event.target.id === 'libraryMode') el('rights').checked = false;
+ update();
+});
+update();
+</script>
+</html>

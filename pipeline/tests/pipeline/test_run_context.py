@@ -108,6 +108,15 @@ class TestRunContext(unittest.TestCase):
             with self.assertRaisesRegex(RunContextError, "engine"):
                 prepare_run_context(path, mismatch, resume=True)
 
+    def test_resume_rejects_a_different_account_upload_even_with_identical_epub(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            original = _context(tmp, user_upload_id="11111111-1111-4111-8111-111111111111")
+            different = _context(tmp, user_upload_id="22222222-2222-4222-8222-222222222222")
+            path = run_context_path(os.path.join(tmp, "build"))
+            prepare_run_context(path, original)
+            with self.assertRaisesRegex(RunContextError, "user_upload_id"):
+                prepare_run_context(path, different, resume=True)
+
     def test_resume_rejects_mismatched_performance_direction_mode(self):
         with tempfile.TemporaryDirectory() as tmp:
             context = _context(tmp)

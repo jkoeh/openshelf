@@ -191,6 +191,8 @@ class Handler(BaseHTTPRequestHandler):
                     job = next((job for job in [*active, *recent] if job.id == job_id), None)
                     if job is None:
                         raise monitor.MonitorError("Job no longer appears in the queue. Refresh and try again.")
+                    if job.source_id == "user-document":
+                        raise monitor.MonitorError("This job is managed by its uploader.")
                     if action in {"high", "normal"} and job.state == "queued":
                         self.server.api.set_priority(job_id, action == "high")
                     elif action == "cancel" and job.state in {"queued", "running"}:

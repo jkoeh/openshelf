@@ -5,18 +5,36 @@ pipeline/docs/step6-r2.md for the layout these keys describe, and
 worker/src/utils/r2-keys.ts for the TypeScript mirror that the worker
 uses to read the same keys — their tests assert identical strings.
 
-All inputs are expected to already be sanitized slugs
-(see openshelf/scrapers/http.py:sanitize). This module performs no
-sanitization, it only joins strings.
+Legacy book keys use sanitized directory names (see
+openshelf/scrapers/http.py:sanitize). The reserved local account-upload
+directory maps to the dedicated, UUID-scoped R2 prefix.
 """
 
 from __future__ import annotations
 
+import re
+from pathlib import Path
+
 from openshelf.config import R2_PREFIX_BOOKS
+
+USER_BOOKS_DIRECTORY = ".user-books"
+_UPLOAD_ID = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
+
+
+def validate_upload_id(upload_id: str | None) -> str:
+    if not isinstance(upload_id, str) or not _UPLOAD_ID.fullmatch(upload_id):
+        raise ValueError("invalid document upload ID")
+    return upload_id
+
+
+def is_user_book_path(path: str | Path) -> bool:
+    return USER_BOOKS_DIRECTORY in Path(path).resolve().parts
 
 
 def book_prefix(author: str, title: str) -> str:
-    """The shared per-book R2 prefix: `books/{author}/{title}`."""
+    """Return the R2 prefix for the specified local book directory."""
+    if author == USER_BOOKS_DIRECTORY:
+        return f"user-books/{validate_upload_id(title)}"
     return f"{R2_PREFIX_BOOKS}/{author}/{title}"
 
 
