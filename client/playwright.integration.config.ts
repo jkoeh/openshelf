@@ -10,8 +10,8 @@ export default defineConfig({
   webServer: {
     command: "npx expo start --web --port 19007",
     url: "http://127.0.0.1:19007",
-    reuseExistingServer: false,
+    reuseExistingServer: !process.env.CI && process.env.OPENSHELF_REUSE_TEST_METRO === "1",
     timeout: 120_000,
-    env: { CI: "1", EXPO_OFFLINE: "1", EXPO_PUBLIC_API_BASE: "http://127.0.0.1:8788/api/v1", EXPO_PUBLIC_GOOGLE_CLIENT_ID: "openshelf-test.apps.googleusercontent.com" },
+    env: { CI: "1", EXPO_OFFLINE: "1", OPENSHELF_INTEGRATION: "1", EXPO_PUBLIC_API_BASE: "/api/v1", EXPO_PUBLIC_GOOGLE_CLIENT_ID: "openshelf-test.apps.googleusercontent.com" },
   },
 });

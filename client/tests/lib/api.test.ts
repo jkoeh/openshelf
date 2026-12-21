@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { productionPagesRedirect } from "../../constants/config";
 import {
 	ApiError,
 	type CatalogParams,
@@ -17,17 +18,36 @@ import {
 	cancelGenerationJob,
 	regenerateGenerationJob,
 	requestExpressiveGenerationJob,
-	verifyAdminIdentity,
+	fetchSession,
+	signInWithGoogle,
+	signOutAccount,
+	fetchUserUploads,
+	uploadUserDocument,
 	fetchBookManagement,
 	deleteBook,
 } from "../../lib/api";
 
 const mockFetch = vi.fn();
 
+it("opens Pages links on the fixed API origin while preserving the selected book", () => {
+	expect(productionPagesRedirect("https://openshelf.pages.dev/read/user-book/id?section=2#word"))
+		.toBe("https://openshelf.johannkoeh.io/read/user-book/id?section=2#word");
+	expect(productionPagesRedirect("https://abc.openshelf.pages.dev//other.test/path", "/api/v1"))
+		.toBe("https://openshelf.johannkoeh.io//other.test/path");
+	expect(productionPagesRedirect("https://demo.openshelf.pages.dev/", "https://staging.test/api/v1")).toBeNull();
+	expect(productionPagesRedirect("https://openshelf.johannkoeh.io/")).toBeNull();
+	expect(productionPagesRedirect("https://otheropenshelf.pages.dev/", "/api/v1")).toBeNull();
+});
+
 beforeEach(() => {
 	mockFetch.mockReset();
 	vi.stubGlobal("fetch", mockFetch);
 });
+
+afterEach(() => vi.unstubAllGlobals());
+
+const session = { csrf: "test-csrf" };
+const documentLocation = new URL("http://localhost:8787/");
 
 describe("source discovery and owner jobs", () => {
 	it("browses a bounded Chinese page without submitting an audio job", async () => {
@@ -89,17 +109,17 @@ describe("source discovery and owner jobs", () => {
 		).rejects.toThrow("limiting downloads");
 		expect(mockFetch).toHaveBeenCalledTimes(1);
 	});
-	it("resolves and deletes a book only with the owner bearer token and no-store", async () => {
+	it("resolves a book with a same-origin session and adds CSRF only for deletion", async () => {
+		vi.stubGlobal("document", { location: documentLocation });
 		mockFetch.mockImplementation(async () => jsonResponse({ deleted: true }));
-		await fetchBookManagement("jane-austen", "pride-g1342", "google-id-token");
-		await deleteBook("jane-austen", "pride-g1342", "google-id-token");
+		await fetchBookManagement("jane-austen", "pride-g1342");
+		await deleteBook("jane-austen", "pride-g1342", session);
 		expect(mockFetch.mock.calls[0][0]).toContain("/books/jane-austen/pride-g1342/management");
 		expect(mockFetch.mock.calls[0][1].method).toBe("GET");
 		expect(mockFetch.mock.calls[1][1].method).toBe("DELETE");
-		for (const [, init] of mockFetch.mock.calls) {
-			expect(init.headers.Authorization).toBe("Bearer google-id-token");
-			expect(init.cache).toBe("no-store");
-		}
+		expect(mockFetch.mock.calls[0][1].headers).toEqual({});
+		expect(mockFetch.mock.calls[1][1].headers).toEqual({ "X-CSRF-Token": session.csrf });
+		for (const [, init] of mockFetch.mock.calls) expect(init).toMatchObject({ credentials: "same-origin", cache: "no-store" });
 	});
 	it("builds an independent EPUB URL for the exact source ID", () => {
 		expect(sourceEpubUrl("gutenberg:2554")).toBe(
@@ -114,18 +134,21 @@ describe("source discovery and owner jobs", () => {
 		expect(mockFetch.mock.calls[0][1]).toEqual({ cache: "no-store" });
 	});
 
-	it("sends the exact source ID and owner bearer token only on job calls", async () => {
+	it("sends the exact source ID and session CSRF only on signed mutations", async () => {
+		vi.stubGlobal("document", { location: documentLocation });
 		mockFetch.mockImplementation(async () => jsonResponse({ id: "job-1" }));
-		await createGenerationJob("gutenberg:11", "owner-secret");
+		await createGenerationJob("gutenberg:11", session);
 		const [url, init] = mockFetch.mock.calls[0] as [string, RequestInit];
 		expect(url).toContain("/generation-jobs");
 		expect(init.method).toBe("POST");
-		expect((init.headers as Record<string, string>).Authorization).toBe("Bearer owner-secret");
+		expect(init.headers).toMatchObject({ "X-CSRF-Token": session.csrf });
 		expect(JSON.parse(init.body as string)).toEqual({ source_id: "gutenberg:11" });
-		await fetchGenerationJob("job-1", "owner-secret");
+		await fetchGenerationJob("job-1");
 		expect(mockFetch.mock.calls[1][0]).toContain("/generation-jobs/job-1");
-		await retryGenerationJob("job-1", "owner-secret");
+		expect(mockFetch.mock.calls[1][1].headers).toBeUndefined();
+		await retryGenerationJob("job-1", session);
 		expect(mockFetch.mock.calls[2][0]).toContain("/generation-jobs/job-1/retry");
+		expect(mockFetch.mock.calls[2][1].headers).toMatchObject({ "X-CSRF-Token": session.csrf });
 	});
 
 	it("creates and reads a public job without an authorization header", async () => {
@@ -133,18 +156,22 @@ describe("source discovery and owner jobs", () => {
 		await createGenerationJob("gutenberg:11");
 		const createInit = mockFetch.mock.calls[0][1] as RequestInit;
 		expect(createInit.headers).toEqual({ "Content-Type": "application/json" });
+		expect(createInit.credentials).toBe("omit");
 		await fetchGenerationJob("job-1");
 		const statusInit = mockFetch.mock.calls[1][1] as RequestInit;
 		expect(statusInit.headers).toBeUndefined();
 	});
 
-	it("sends browser owner credentials only to admin actions", async () => {
+	it("sends the Google credential once and uses CSRF for account and admin writes", async () => {
+		vi.stubGlobal("document", { location: documentLocation });
 		mockFetch.mockImplementation(async () => jsonResponse({ id: "job-1" }));
-		await verifyAdminIdentity("google-id-token");
-		await cancelGenerationJob("job-1", "google-id-token");
-		await regenerateGenerationJob("gutenberg:11", "google-id-token");
-		await requestExpressiveGenerationJob("gutenberg:11", "google-id-token", true);
-		expect(mockFetch.mock.calls[0][0]).toContain("/admin/me");
+		await signInWithGoogle("google-id-token", session);
+		await cancelGenerationJob("job-1", session);
+		await regenerateGenerationJob("gutenberg:11", session);
+		await requestExpressiveGenerationJob("gutenberg:11", session, true);
+		await signOutAccount(session);
+		expect(mockFetch.mock.calls[0][0]).toContain("/auth/google");
+		expect(JSON.parse(mockFetch.mock.calls[0][1].body)).toEqual({ credential: "google-id-token" });
 		expect(mockFetch.mock.calls[1][0]).toContain("/generation-jobs/job-1/cancel");
 		expect(JSON.parse(mockFetch.mock.calls[2][1].body)).toEqual({
 			source_id: "gutenberg:11",
@@ -156,9 +183,39 @@ describe("source discovery and owner jobs", () => {
 			regenerate: true,
 		});
 		for (const [, init] of mockFetch.mock.calls) {
-			expect(init.headers.Authorization).toBe("Bearer google-id-token");
-			expect(init.cache).toBe("no-store");
+			expect(init.headers.Authorization).toBeUndefined();
+			expect(init.headers["X-CSRF-Token"]).toBe(session.csrf);
+			expect(init).toMatchObject({ cache: "no-store", credentials: "same-origin", redirect: "error" });
 		}
+		expect(mockFetch.mock.calls[4][0]).toContain("/auth/logout");
+	});
+
+	it("keeps upload metadata in multipart data and requires separate public consent", async () => {
+		vi.stubGlobal("document", { location: documentLocation });
+		mockFetch.mockImplementation(async () => jsonResponse({ id: "upload-1" }));
+		for (const visibility of ["private", "public"] as const) {
+			await uploadUserDocument(session, { title: "Shared title?", author: "Author", language: "zh", format: "txt", visibility }, new Blob(["Hello"]));
+		}
+		for (const [index, visibility] of ["private", "public"].entries()) {
+			const [url, init] = mockFetch.mock.calls[index];
+			expect(url).toBe("http://localhost:8787/api/v1/uploads");
+			expect(init.headers).toEqual({ "X-CSRF-Token": session.csrf });
+			expect(init.body.get("title")).toBe("Shared title?");
+			expect(init.body.get("author")).toBe("Author");
+			expect(init.body.get("visibility")).toBe(visibility);
+			expect(init.body.get("rights")).toBe("yes");
+			expect(init.body.get("publish")).toBe(visibility === "public" ? "yes" : null);
+			expect(await init.body.get("file").text()).toBe("Hello");
+		}
+		await fetchUserUploads(30, 30);
+		expect(mockFetch.mock.calls[2][0]).toContain("/uploads?offset=30&limit=30");
+	});
+
+	it("blocks account traffic if the Worker is configured on a foreign origin", async () => {
+		vi.stubGlobal("document", { location: new URL("https://elsewhere.example/") });
+		await expect(fetchSession()).rejects.toThrow("same-origin API");
+		await expect(signInWithGoogle("google-id-token", session)).rejects.toThrow("same-origin API");
+		expect(mockFetch).not.toHaveBeenCalled();
 	});
 });
 

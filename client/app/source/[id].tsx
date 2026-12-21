@@ -12,25 +12,60 @@ import {
 } from "react-native";
 import Header from "../../components/Header";
 import { useTheme } from "../../hooks/useTheme";
-import { createGenerationJob, fetchGenerationJob, fetchSourceEpub } from "../../lib/api";
+import { useUploadedBookGate } from "../../hooks/useUploadedBookGate";
+import {
+	ApiError,
+	createGenerationJob,
+	fetchGenerationJob,
+	fetchSourceEpub,
+	fetchUpload,
+	fetchUploadReading,
+} from "../../lib/api";
 import { audioCreation } from "../../lib/audio-creation";
 import { parseSourceEpub, type SourceSection } from "../../lib/source-epub";
-import type { GenerationJob } from "../../types";
+import type { GenerationJob, UserUpload } from "../../types";
 
 const CHINESE_CHAPTER = /^第[一二三四五六七八九十百千〇零两兩\d]+[回章節节]/u;
 
 export default function SourceReader() {
-	const params = useLocalSearchParams<{
-		id: string;
-		title: string;
-		author: string;
-		job?: string;
-		state?: string;
-		indexed?: string;
-		language?: string;
-	}>();
+	const params = useLocalSearchParams<SourceReaderParams>();
+	const uploaded = params.upload === "1";
+	const { ready, accountId } = useUploadedBookGate(uploaded);
+	if (!ready) return null;
+	return (
+		<SourceReaderView
+			key={JSON.stringify([params.id, uploaded, uploaded ? accountId : null])}
+			params={params}
+			uploaded={uploaded}
+			canOpenUpload={accountId !== null}
+		/>
+	);
+}
+
+type SourceReaderParams = {
+	id: string;
+	title?: string;
+	author?: string;
+	job?: string;
+	state?: string;
+	indexed?: string;
+	language?: string;
+	upload?: string;
+};
+
+function SourceReaderView({
+	params,
+	uploaded,
+	canOpenUpload,
+}: {
+	params: SourceReaderParams;
+	uploaded: boolean;
+	canOpenUpload: boolean;
+}) {
 	const router = useRouter();
 	const { colors } = useTheme();
+	const [upload, setUpload] = useState<UserUpload | null>(null);
+	const [accessDenied, setAccessDenied] = useState(uploaded && !canOpenUpload);
 	const [sections, setSections] = useState<SourceSection[]>([]);
 	const [section, setSection] = useState(0);
 	const [job, setJob] = useState<GenerationJob | null>(null);
@@ -45,7 +80,12 @@ export default function SourceReader() {
 		promise: Promise<GenerationJob>;
 	} | null>(null);
 	const progress = audioCreation(job);
-	const active = !audioError && (!job || job.state === "queued" || job.state === "running");
+	const jobId = uploaded ? upload?.job_id : params.job;
+	const uploadLoaded = upload !== null;
+	const active =
+		(!uploaded || Boolean(jobId)) &&
+		!audioError &&
+		(!job || job.state === "queued" || job.state === "running");
 
 	useEffect(() => {
 		let alive = true;
@@ -81,51 +121,81 @@ export default function SourceReader() {
 	}, [active, bob]);
 
 	useEffect(() => {
+		if (accessDenied) return;
 		const controller = new AbortController();
 		setTextError("");
 		setSections([]);
-		fetchSourceEpub(params.id, controller.signal)
-			.then((bytes) => {
-				const content = parseSourceEpub(bytes, params.language);
-				if (!controller.signal.aborted) {
-					setSections(content);
-					setSection(0);
+		const loadText = async () => {
+			try {
+				let language = params.language;
+				let bytes: Uint8Array;
+				if (uploaded) {
+					const metadata = await fetchUpload(params.id, controller.signal);
+					if (controller.signal.aborted) return;
+					setUpload(metadata);
+					language = metadata.language;
+					if (!metadata.reading_ready) {
+						setTextError("Book text is still being prepared.");
+						return;
+					}
+					bytes = await fetchUploadReading(params.id, controller.signal);
+				} else {
+					bytes = await fetchSourceEpub(params.id, controller.signal);
 				}
-			})
-			.catch((error) => {
-				if (!controller.signal.aborted) setTextError(error.message);
-			});
+				if (controller.signal.aborted) return;
+				setSections(parseSourceEpub(bytes, language));
+				setSection(0);
+			} catch (error) {
+				if (controller.signal.aborted) return;
+				if (uploaded && error instanceof ApiError && [401, 403, 404].includes(error.status)) {
+					setUpload(null);
+					setAccessDenied(true);
+				} else {
+					setTextError(error instanceof Error ? error.message : "Could not load the book.");
+				}
+			}
+		};
+		void loadText();
 		return () => controller.abort();
-	}, [params.id, params.language, attempt]);
+	}, [accessDenied, params.id, params.language, attempt, uploaded]);
 
 	useEffect(() => {
-		let alive = true;
+		if (accessDenied || (uploaded && !uploadLoaded)) return;
+		const controller = new AbortController();
 		let timer: ReturnType<typeof setTimeout> | undefined;
-		let currentId = params.job;
+		let currentId = jobId;
 		const follow = async (promise: Promise<GenerationJob>) => {
 			try {
 				const next = await promise;
-				if (!alive) return;
+				if (controller.signal.aborted) return;
 				currentId = next.id;
 				setJob(next);
 				setAudioError("");
 				if (next.state === "queued" || next.state === "running") {
-					timer = setTimeout(() => follow(fetchGenerationJob(next.id)), 15_000);
+					timer = setTimeout(() => follow(fetchGenerationJob(next.id, controller.signal)), 15_000);
 				}
 			} catch (error) {
-				if (!alive) return;
+				if (controller.signal.aborted) return;
 				setAudioError(
-					error instanceof Error ? error.message : "Audio is unavailable. You can keep reading.",
+					!uploaded && error instanceof Error
+						? error.message
+						: "Audio status is unavailable. You can keep reading.",
 				);
 				// Retry status reads without submitting a duplicate generation job.
-				if (currentId) timer = setTimeout(() => follow(fetchGenerationJob(currentId!)), 15_000);
+				if (currentId) {
+					const id = currentId;
+					timer = setTimeout(() => follow(fetchGenerationJob(id, controller.signal)), 15_000);
+				}
 			}
 		};
-		if (params.indexed === "0")
+		if (uploaded) {
+			if (jobId) follow(fetchGenerationJob(jobId, controller.signal));
+			else setAudioError("Narration will appear here after you queue this book from My books.");
+		} else if (params.indexed === "0")
 			setAudioError(
 				"Audio can be prepared after this edition is added to the catalog. You can keep reading.",
 			);
-		else if (params.job) follow(fetchGenerationJob(params.job));
+		else if (jobId) follow(fetchGenerationJob(jobId, controller.signal));
 		else if (params.state === "failed" || params.state === "canceled")
 			setAudioError("Audio is unavailable. You can keep reading.");
 		else {
@@ -137,19 +207,35 @@ export default function SourceReader() {
 			follow(started.current.promise);
 		}
 		return () => {
-			alive = false;
+			controller.abort();
 			if (timer) clearTimeout(timer);
 		};
-	}, [params.id, params.job, params.state, params.indexed]);
+	}, [accessDenied, jobId, params.id, params.state, params.indexed, uploaded, uploadLoaded]);
 
-	const ready = job?.state === "completed" && job.author_slug && job.title_slug;
-	const chinese = (sections[section]?.language ?? params.language)?.startsWith("zh");
+	if (accessDenied) {
+		return (
+			<View style={{ flex: 1, backgroundColor: colors.background }}>
+				<Header showBack />
+				<View style={{ flex: 1, alignItems: "center", justifyContent: "center" }}>
+					<Text accessibilityRole="alert" style={{ color: colors.textSecondary }}>Book not found</Text>
+				</View>
+			</View>
+		);
+	}
+
+	const publishedAuthor = uploaded ? "user-book" : job?.author_slug;
+	const publishedTitle = uploaded ? upload?.id : job?.title_slug;
+	const ready = job?.state === "completed" && publishedAuthor && publishedTitle;
+	const language = uploaded ? upload?.language : params.language;
+	const bookTitle = uploaded ? upload?.title : params.title;
+	const bookAuthor = uploaded ? upload?.author : params.author;
+	const chinese = (sections[section]?.language ?? language)?.startsWith("zh");
 	const firstChapter = chinese
 		? (sections[section]?.paragraphs.findIndex((text) => CHINESE_CHAPTER.test(text.trim())) ?? -1)
 		: -1;
 	return (
 		<View style={{ flex: 1, backgroundColor: colors.background }}>
-			<Header showBack title={params.title || "Read now"} />
+			<Header showBack title={bookTitle || "Read now"} />
 			<View
 				style={{
 					padding: 16,
@@ -175,8 +261,8 @@ export default function SourceReader() {
 								router.push({
 									pathname: "/read/[author]/[title]",
 									params: {
-										author: job.author_slug!,
-										title: job.title_slug!,
+										author: publishedAuthor,
+										title: publishedTitle,
 										autoplay: "1",
 										rendition:
 											job.mode === "expressive"
@@ -279,7 +365,7 @@ export default function SourceReader() {
 					}}
 				>
 					<Text style={{ color: colors.textSecondary, marginBottom: 20 }}>
-						{params.author} · Section {section + 1} of {sections.length}
+						{bookAuthor} · Section {section + 1} of {sections.length}
 					</Text>
 					{firstChapter > 0 && (
 						<Pressable

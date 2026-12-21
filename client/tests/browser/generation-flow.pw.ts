@@ -7,7 +7,11 @@ const edition: SourceBook = {
   state: "ready_to_generate", job_id: null, author_slug: null, title_slug: null,
 };
 
+const guestSession = { user: null, csrf: "guest-csrf", nonce: "guest-nonce" };
+const adminSession = { user: { id: "admin", email: "johnkoeh@gmail.com", admin: true }, csrf: "account-csrf", nonce: "" };
+
 async function mockCatalog(page: import("@playwright/test").Page, books: SourceBook[] = [edition]) {
+  await page.route("**/api/v1/auth/session", route => route.fulfill({ json: guestSession }));
   await page.route("https://standardebooks.org/**", route => route.fulfill({ contentType: "application/xhtml+xml", body: "<html/>" }));
   await page.route("**/api/v1/catalog**", async (route) => route.fulfill({ json: {
     version: 2, generated_at: "2026-09-29", books: [], total: 0, page: 1, limit: 20,
@@ -21,15 +25,25 @@ async function mockCatalog(page: import("@playwright/test").Page, books: SourceB
   await page.route("**/api/v1/source-books?*", async (route) => route.fulfill({ json: { books } }));
 }
 
-async function mockGoogleSignIn(page: import("@playwright/test").Page) {
+async function mockGoogleSignIn(page: import("@playwright/test").Page, account = adminSession) {
+  let signedIn = false;
   await page.route("https://accounts.google.com/gsi/client", async (route) => route.fulfill({
     contentType: "application/javascript",
-    body: `window.google={accounts:{id:{initialize:({callback})=>{window.adminCallback=callback},renderButton:(element)=>{const button=document.createElement('button');button.textContent='Sign in with Google';button.onclick=()=>window.adminCallback({credential:'mock-google-token'});element.appendChild(button)},disableAutoSelect:()=>{}}}};`,
+    body: `window.google={accounts:{id:{initialize:({callback,nonce})=>{if(nonce!=='guest-nonce')throw Error('Missing challenge');window.adminCallback=callback},renderButton:(element)=>{const button=document.createElement('button');button.textContent='Sign in with Google';button.onclick=()=>window.adminCallback({credential:'mock-google-token'});element.appendChild(button)},disableAutoSelect:()=>{}}}};`,
   }));
-  await page.route("**/api/v1/admin/me", async (route) => {
-    expect(route.request().headers().authorization).toBe("Bearer mock-google-token");
-    await route.fulfill({ json: { email: "johnkoeh@gmail.com" } });
+  await page.route("**/api/v1/auth/session", route => route.fulfill({ json: signedIn ? account : guestSession }));
+  await page.route("**/api/v1/auth/google", async (route) => {
+    expect(route.request().headers()["x-csrf-token"]).toBe(guestSession.csrf);
+    expect(route.request().postDataJSON()).toEqual({ credential: "mock-google-token" });
+    signedIn = true;
+    await route.fulfill({ json: account });
   });
+  await page.route("**/api/v1/auth/logout", async (route) => {
+    expect(route.request().headers()["x-csrf-token"]).toBe(account.csrf);
+    signedIn = false;
+    await route.fulfill({ json: guestSession });
+  });
+  return { expire: () => { signedIn = false; } };
 }
 
 test("mobile visitor requests an audiobook without a token and opens it when ready", async ({ page }, testInfo) => {
@@ -108,6 +122,56 @@ test("read now keeps text available when the audio queue is full", async ({ page
   await page.screenshot({ path: testInfo.outputPath("source-reader-mobile.png"), fullPage: true });
 });
 
+test("a full document queue keeps the private import available without uploading again", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await mockCatalog(page);
+  await mockGoogleSignIn(page, {
+    ...adminSession, user: { id: "creator", email: "reader@example.com", admin: false },
+  });
+  const upload = {
+    id: "6876f817-fbf1-457f-95cc-38628239bfc4", source_id: "document:6876f817-fbf1-457f-95cc-38628239bfc4",
+    title: "Private journal", author: "Reader", language: "en", format: "txt", visibility: "private",
+    reading_ready: false, created_at: "2026-09-29", job_id: null,
+  };
+  const job = {
+    id: "uploaded-job", source_id: upload.source_id, mode: "standard", state: "queued", stage: "queued",
+    author_slug: null, title_slug: null, error_code: null, created_at: "2026-09-29", updated_at: "2026-09-29",
+  };
+  let uploads = 0;
+  let starts = 0;
+  await page.route("**/api/v1/uploads", async route => {
+    expect(route.request().headers()["x-csrf-token"]).toBe(adminSession.csrf);
+    expect(route.request().postData()).toContain('name="visibility"\r\n\r\nprivate');
+    uploads++;
+    await route.fulfill({ status: 201, json: upload });
+  });
+  await page.route("**/api/v1/uploads?*", route => route.fulfill({ json: { uploads: [upload], next_offset: null } }));
+  await page.route(`**/api/v1/uploads/${upload.id}`, route => route.fulfill({ json: upload }));
+  await page.route("**/api/v1/generation-jobs", route => {
+    expect(route.request().postDataJSON()).toEqual({ source_id: upload.source_id });
+    if (++starts === 1) return route.fulfill({ status: 429, json: { error: { code: "QUEUE_FULL" } } });
+    return route.fulfill({ json: job });
+  });
+  await page.route(`**/api/v1/generation-jobs/${job.id}`, route => route.fulfill({ json: job }));
+
+  await page.goto("/");
+  await page.getByRole("button", { name: "Import document", exact: true }).click();
+  await page.getByRole("button", { name: "Sign in with Google" }).click();
+  await page.getByRole("button", { name: "Paste text", exact: true }).click();
+  await page.getByLabel("Paste document text").fill("The garden still needs water.");
+  await page.getByLabel("Book title").fill(upload.title);
+  await page.getByLabel("Author", { exact: true }).fill(upload.author);
+  await expect(page.getByRole("radio", { name: "Private" })).toBeChecked();
+  await page.getByRole("checkbox", { name: /permission to process/ }).check();
+  await page.getByRole("button", { name: "Create private book" }).click();
+  const card = page.getByTestId(`user-upload-${upload.id}`);
+  await expect(card.getByRole("alert")).toContainText("The generation queue is full");
+  await card.getByRole("button", { name: "Try queueing again" }).click();
+  await expect(card.getByText("Queued", { exact: true })).toBeVisible();
+  expect(uploads).toBe(1);
+  expect(starts).toBe(2);
+});
+
 test("Chinese Read now opens the cached edition when audio and upstream are unavailable", async ({ page }) => {
   const chinese: SourceBook = { ...edition, source_id: "wikisource:zh:1:10:1234567890abcdef", title: "古书", author: "古人", language: "zh", reading_cached: true };
   await mockCatalog(page, [chinese]);
@@ -149,7 +213,7 @@ for (const [stage, verb, percent] of [["download", "Gathering", 25], ["synthesis
 
 async function mockPublishedBook(page: import("@playwright/test").Page) {
   await mockCatalog(page, []);
-  await mockGoogleSignIn(page);
+  const account = await mockGoogleSignIn(page);
   const rendition = "kokoro-af-heart", build = "1234567890abcdef";
   const sections = [{ sequence: 1, section_type: "chapter", ordinal: 1, display_label: "I",
     display_title: "", filename: "section-01.m4a", duration_seconds: 100, word_count: 200 }];
@@ -167,14 +231,14 @@ async function mockPublishedBook(page: import("@playwright/test").Page) {
   } }));
   await page.route(root, route => {
     if (route.request().method() === "DELETE") {
-      expect(route.request().headers().authorization).toBe("Bearer mock-google-token");
+      expect(route.request().headers()["x-csrf-token"]).toBe(adminSession.csrf);
       deleted = true; deletes++;
       return route.fulfill({ json: { deleted: true } });
     }
     return route.fulfill({ json: book });
   });
   await page.route(root + "/management", route => {
-    expect(route.request().headers().authorization).toBe("Bearer mock-google-token");
+    expect(route.request().headers()["x-csrf-token"]).toBeUndefined();
     return route.fulfill({ json: { source_id: "gutenberg:1342", active_job_id: null, deleting: false } });
   });
   await page.route(root + "/builds", route => route.fulfill({ json: { ...book, renditions: {
@@ -183,7 +247,7 @@ async function mockPublishedBook(page: import("@playwright/test").Page) {
       total_duration_seconds: 100, section_count: 1, sections }] },
   } } }));
   await page.route(root + "/cover", route => route.fulfill({ status: 404 }));
-  return { getDeletes: () => deletes };
+  return { getDeletes: () => deletes, expire: account.expire };
 }
 
 test("book owner sign-in persists across navigation and deletion needs explicit confirmation", async ({ page }, testInfo) => {
@@ -191,7 +255,7 @@ test("book owner sign-in persists across navigation and deletion needs explicit 
   const fixture = await mockPublishedBook(page);
   await page.goto("/");
   await expect(page.getByRole("button", { name: "Delete book", exact: true })).toHaveCount(0);
-  await page.getByRole("button", { name: "Owner controls" }).click();
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
   await page.getByRole("button", { name: "Sign in with Google" }).click();
   await page.getByText("Pride and Prejudice", { exact: true }).last().click();
   await expect(page).toHaveURL(/\/book\/jane-austen\/pride-g1342/);
@@ -218,19 +282,19 @@ test("book owner can regenerate and cancel while existing audio stays playable",
     created_at: "2026-10-11", updated_at: "2026-10-11" };
   let creates = 0;
   await page.route("**/api/v1/generation-jobs", route => {
-    expect(route.request().headers().authorization).toBe("Bearer mock-google-token");
+    expect(route.request().headers()["x-csrf-token"]).toBe(adminSession.csrf);
     expect(route.request().postDataJSON()).toEqual({ source_id: "gutenberg:1342", regenerate: true });
     creates++;
     return route.fulfill({ json: job });
   });
   await page.route("**/api/v1/generation-jobs/book-job", route => route.fulfill({ json: job }));
   await page.route("**/api/v1/generation-jobs/book-job/cancel", route => {
-    expect(route.request().headers().authorization).toBe("Bearer mock-google-token");
+    expect(route.request().headers()["x-csrf-token"]).toBe(adminSession.csrf);
     return route.fulfill({ json: { ...job, state: "canceled", stage: "canceled" } });
   });
   await page.goto("/book/jane-austen/pride-g1342");
   await expect(page.getByRole("button", { name: "Regenerate audio", exact: true })).toHaveCount(0);
-  await page.getByRole("button", { name: "Owner controls" }).click();
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
   await page.getByRole("button", { name: "Sign in with Google" }).click();
   await page.getByRole("button", { name: "Regenerate audio", exact: true }).click();
   await expect(page.getByText("Regeneration queued · queued")).toBeVisible();
@@ -260,7 +324,7 @@ test("book owner can retry interrupted deletion and must confirm paid regenerati
     return route.fulfill({ status: 429, json: { error: { code: "LIMIT_REACHED", message: "Generation quota reached" } } });
   });
   await page.goto("/book/jane-austen/pride-g1342");
-  await page.getByRole("button", { name: "Owner controls" }).click();
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
   await page.getByRole("button", { name: "Sign in with Google" }).click();
   await page.getByRole("button", { name: "Regenerate expressive audio" }).click();
   await expect(page.getByText(/paid OpenAI direction/)).toBeVisible();
@@ -278,17 +342,18 @@ test("book owner can retry interrupted deletion and must confirm paid regenerati
 });
 
 test("book owner loses mutation controls when the session expires", async ({ page }) => {
-  await mockPublishedBook(page);
-  await page.route("**/api/v1/generation-jobs", route => route.fulfill({ status: 401, json: {
-    error: { code: "UNAUTHORIZED", message: "Owner session expired" },
-  } }));
+  const account = await mockPublishedBook(page);
+  await page.route("**/api/v1/generation-jobs", route => {
+    account.expire();
+    return route.fulfill({ status: 401, json: { error: { code: "UNAUTHORIZED", message: "Owner session expired" } } });
+  });
   await page.goto("/book/jane-austen/pride-g1342");
-  await page.getByRole("button", { name: "Owner controls" }).click();
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
   await page.getByRole("button", { name: "Sign in with Google" }).click();
   await page.getByRole("button", { name: "Regenerate audio", exact: true }).click();
   await expect(page.getByText(/Owner session expired/)).toBeVisible();
   await expect(page.getByRole("button", { name: "Delete book", exact: true })).toHaveCount(0);
-  await expect(page.getByRole("button", { name: "Owner controls", exact: true })).toHaveText("Owner controls");
+  await expect(page.getByRole("button", { name: "Sign in", exact: true })).toHaveText("Sign in");
 });
 
 test("desktop shows two edition cards and keeps failed jobs out of public retry", async ({ page }, testInfo) => {
@@ -374,7 +439,7 @@ test("mobile owner sign-in unlocks cancellation without exposing a local key", a
   await page.route("**/api/v1/generation-jobs/job-1", async (route) => route.fulfill({ json: queued }));
   let canceled = false;
   await page.route("**/api/v1/generation-jobs/job-1/cancel", async (route) => {
-    expect(route.request().headers().authorization).toBe("Bearer mock-google-token");
+    expect(route.request().headers()["x-csrf-token"]).toBe(adminSession.csrf);
     canceled = true;
     await route.fulfill({ json: { ...queued, state: "canceled", stage: "canceled" } });
   });
@@ -382,8 +447,8 @@ test("mobile owner sign-in unlocks cancellation without exposing a local key", a
   await page.getByRole("textbox", { name: "Search books" }).fill("alice");
   await expect(page.getByText(edition.title)).toBeVisible();
   await expect(page.getByRole("button", { name: "Cancel generation" })).toHaveCount(0);
-  await page.getByRole("button", { name: "Owner controls" }).click();
-  const dialog = page.getByRole("dialog", { name: "Owner controls" });
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "OpenShelf account" });
   await expect(dialog).toBeVisible();
   await page.screenshot({ path: testInfo.outputPath("owner-sign-in-mobile.png"), fullPage: true });
   await page.getByRole("button", { name: "Sign in with Google" }).click();
@@ -393,11 +458,11 @@ test("mobile owner sign-in unlocks cancellation without exposing a local key", a
   await expect(page.getByText("Request canceled.")).toBeVisible();
   expect(canceled).toBe(true);
   await expect(page.getByLabel("Owner token")).toHaveCount(0);
-  await page.getByRole("button", { name: "Owner controls" }).click();
+  await page.getByRole("button", { name: "Account", exact: true }).click();
   await expect(dialog.getByText(/Signed in as johnkoeh@gmail.com/)).toBeVisible();
   await dialog.getByRole("button", { name: "Sign out" }).click();
   await expect(dialog).toHaveCount(0);
-  await expect(page.getByRole("button", { name: "Owner controls" })).toHaveText("Owner controls");
+  await expect(page.getByRole("button", { name: "Sign in", exact: true })).toHaveText("Sign in");
   await expect(page.getByRole("button", { name: "Generate expressive audio" })).toHaveCount(0);
   expect(await page.evaluate(() => JSON.stringify({ ...localStorage, ...sessionStorage }))).not.toContain("mock-google-token");
 });
@@ -408,9 +473,9 @@ test("owner modal fits narrow and short screens and restores keyboard focus", as
   await page.goto("/");
   for (const viewport of [{ width: 320, height: 568 }, { width: 844, height: 390 }, { width: 1280, height: 900 }]) {
     await page.setViewportSize(viewport);
-    const trigger = page.getByRole("button", { name: "Owner controls", exact: true });
+    const trigger = page.getByRole("button", { name: "Sign in", exact: true });
     await trigger.click();
-    const dialog = page.getByRole("dialog", { name: "Owner controls" });
+    const dialog = page.getByRole("dialog", { name: "OpenShelf account" });
     await expect(dialog).toBeVisible();
     await expect(dialog.getByRole("button", { name: "Sign in with Google" })).toBeVisible();
     const card = await page.getByTestId("owner-modal-card").boundingBox();
@@ -428,7 +493,7 @@ test("owner modal fits narrow and short screens and restores keyboard focus", as
     await expect(dialog).toHaveCount(0);
     await expect(trigger).toBeFocused();
     await trigger.click();
-    await dialog.getByRole("button", { name: "Close owner controls" }).click();
+    await dialog.getByRole("button", { name: "Close account" }).click();
     await expect(dialog).toHaveCount(0);
     await trigger.click();
     await page.getByTestId("owner-modal-backdrop").click({ position: { x: 5, y: 5 } });
@@ -446,8 +511,8 @@ test("owner can retry after the Google script fails to load", async ({ page }) =
     else await route.fallback();
   });
   await page.goto("/");
-  await page.getByRole("button", { name: "Owner controls" }).click();
-  const dialog = page.getByRole("dialog", { name: "Owner controls" });
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "OpenShelf account" });
   await expect(dialog.getByRole("alert")).toContainText("Google sign-in could not load");
   await dialog.getByRole("button", { name: "Retry sign-in" }).click();
   await dialog.getByRole("button", { name: "Sign in with Google" }).click();
@@ -459,22 +524,22 @@ test("owner verification distinguishes access rejection from service failures", 
   await mockCatalog(page);
   await mockGoogleSignIn(page);
   let status = 401;
-  await page.route("**/api/v1/admin/me", async (route) => {
+  await page.route("**/api/v1/auth/google", async (route) => {
     await route.fulfill({ status, json: { error: { code: "TEST_ERROR", message: "Fixture" } } });
   });
   await page.goto("/");
-  await page.getByRole("button", { name: "Owner controls" }).click();
-  const dialog = page.getByRole("dialog", { name: "Owner controls" });
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "OpenShelf account" });
   for (const [responseStatus, message] of [
-    [401, "This Google account is not authorized"],
-    [503, "Owner sign-in is temporarily unavailable"],
+    [401, "Google could not verify this sign-in"],
+    [503, "Sign-in is temporarily unavailable"],
     [429, "Too many sign-in attempts"],
     [500, "Could not check your account"],
   ] as const) {
     status = responseStatus;
     await dialog.getByRole("button", { name: "Sign in with Google" }).click();
     await expect(dialog.getByRole("alert")).toContainText(message);
-    await expect(page.getByRole("button", { name: "Owner controls", exact: true })).toHaveText("Owner controls");
+    await expect(page.getByRole("button", { name: "Sign in", exact: true })).toHaveText("Sign in");
   }
 });
 
@@ -489,12 +554,15 @@ test("owner sign-in times out and can recover without reopening the modal", asyn
     await route.fallback();
   });
   await page.goto("/");
-  await page.getByRole("button", { name: "Owner controls" }).click();
-  const dialog = page.getByRole("dialog", { name: "Owner controls" });
-  await expect(dialog.getByText("Loading Google sign-in…")).toBeVisible();
-  await expect(dialog.getByRole("alert")).toContainText("Google sign-in could not load", { timeout: 15_000 });
-  await dialog.getByRole("button", { name: "Retry sign-in" }).click();
-  releaseScript();
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "OpenShelf account" });
+  try {
+    await expect.poll(() => scriptAttempts).toBe(1);
+    await expect(dialog.getByRole("alert")).toContainText("Google sign-in could not load", { timeout: 15_000 });
+    await dialog.getByRole("button", { name: "Retry sign-in" }).click();
+  } finally {
+    releaseScript();
+  }
   await expect(dialog.getByRole("button", { name: "Sign in with Google" })).toBeVisible();
 });
 
@@ -507,7 +575,7 @@ test("mobile owner confirms an OpenAI-directed job before it is created", async 
     state: "queued", stage: "queued", author_slug: null, title_slug: null,
     error_code: null, created_at: "2026-09-29", updated_at: "2026-09-29" };
   await page.route("**/api/v1/generation-jobs", async (route) => {
-    expect(route.request().headers().authorization).toBe("Bearer mock-google-token");
+    expect(route.request().headers()["x-csrf-token"]).toBe(adminSession.csrf);
     expect(route.request().postDataJSON()).toEqual({
       source_id: "gutenberg:11", mode: "expressive", regenerate: false,
     });
@@ -519,7 +587,7 @@ test("mobile owner confirms an OpenAI-directed job before it is created", async 
   await page.goto("/");
   await page.getByRole("textbox", { name: "Search books" }).fill("alice");
   await expect(page.getByRole("button", { name: "Generate expressive audio" })).toHaveCount(0);
-  await page.getByRole("button", { name: "Owner controls" }).click();
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
   await page.getByRole("button", { name: "Sign in with Google" }).click();
   await page.getByRole("button", { name: "Generate expressive audio" }).click();
   await expect(page.getByText(/uses OpenAI emotion direction/)).toBeVisible();
@@ -543,7 +611,7 @@ test("owner can start expressive regeneration after standard completion reaches 
     } }));
   let created = 0;
   await page.route("**/api/v1/generation-jobs", async (route) => {
-    expect(route.request().headers().authorization).toBe("Bearer mock-google-token");
+    expect(route.request().headers()["x-csrf-token"]).toBe(adminSession.csrf);
     expect(route.request().postDataJSON()).toEqual({
       source_id: "gutenberg:11", mode: "expressive", regenerate: true,
     });
@@ -564,7 +632,7 @@ test("owner can start expressive regeneration after standard completion reaches 
   await page.goto("/");
   await page.getByRole("textbox", { name: "Search books" }).fill("alice");
   await expect(page.getByRole("button", { name: "Read now" })).toBeVisible();
-  await page.getByRole("button", { name: "Owner controls" }).click();
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
   await page.getByRole("button", { name: "Sign in with Google" }).click();
   await page.getByRole("button", { name: "Generate expressive audio" }).click();
   await page.getByRole("button", { name: "Start expressive job" }).click();
@@ -578,7 +646,7 @@ test("published audiobook remains playable while owner retries failed regenerati
     author_slug: "lewis-carroll", title_slug: "alice-g11" }]);
   await mockGoogleSignIn(page);
   await page.route("**/api/v1/generation-jobs/job-2/retry", async (route) => {
-    expect(route.request().headers().authorization).toBe("Bearer mock-google-token");
+    expect(route.request().headers()["x-csrf-token"]).toBe(adminSession.csrf);
     await route.fulfill({ json: { id: "job-2", source_id: "gutenberg:11", state: "queued",
       stage: "queued", author_slug: "lewis-carroll", title_slug: "alice-g11",
       error_code: null, created_at: "2026-09-29", updated_at: "2026-09-29" } });
@@ -591,7 +659,7 @@ test("published audiobook remains playable while owner retries failed regenerati
   await page.goto("/");
   await page.getByRole("textbox", { name: "Search books" }).fill("alice");
   await expect(page.getByRole("button", { name: "Read now" })).toBeVisible();
-  await page.getByRole("button", { name: "Owner controls" }).click();
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
   await page.getByRole("button", { name: "Sign in with Google" }).click();
   await page.getByRole("button", { name: "Retry generation" }).click();
   await expect(page.getByText("Standard generation queued")).toBeVisible();

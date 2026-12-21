@@ -26,7 +26,7 @@ export default function BookOwnerActions({
 	onDeleted: () => void;
 	onRefresh: () => void;
 }) {
-	const { token, setToken } = useOwner();
+	const { adminSession: session, invalidateSession } = useOwner();
 	const { colors, theme } = useTheme();
 	const [details, setDetails] = useState<BookManagement | null>(null);
 	const [job, setJob] = useState<GenerationJob | null>(null);
@@ -42,10 +42,10 @@ export default function BookOwnerActions({
 		setDetails(null);
 		setJob(null);
 		setPending(null);
-		if (!token) return;
+		if (!session) return;
 		setLoading(true);
 		setError("");
-		fetchBookManagement(author, title, token)
+		fetchBookManagement(author, title)
 			.then(async (data) => {
 				if (!alive) return;
 				setDetails(data);
@@ -56,7 +56,7 @@ export default function BookOwnerActions({
 			})
 			.catch((reason) => {
 				if (!alive) return;
-				if (reason instanceof ApiError && reason.status === 401) setToken(null);
+				if (reason instanceof ApiError && reason.status === 401) invalidateSession();
 				setError(
 					reason instanceof Error
 						? reason.message
@@ -69,14 +69,14 @@ export default function BookOwnerActions({
 		return () => {
 			alive = false;
 		};
-	}, [author, title, token, attempt, setToken]);
+	}, [author, title, session, attempt, invalidateSession]);
 
 	const active = job
 		? job.state === "queued" || job.state === "running"
 		: !!details?.active_job_id;
 	const jobId = job?.id;
 	useEffect(() => {
-		if (!token || !active || !jobId) return;
+		if (!session || !active || !jobId) return;
 		let alive = true;
 		const refresh = () =>
 			fetchGenerationJob(jobId)
@@ -98,32 +98,32 @@ export default function BookOwnerActions({
 			alive = false;
 			clearInterval(timer);
 		};
-	}, [token, active, jobId]);
+	}, [session, active, jobId]);
 
 	async function act(action: "standard" | "expressive" | "cancel" | "delete") {
-		if (!token || busy || !details) return;
+		if (!session || busy || !details) return;
 		setBusy(true);
 		setError("");
 		try {
 			if (action === "delete") {
-				await deleteBook(author, title, token);
+				await deleteBook(author, title, session);
 				onDeleted();
 			} else if (action === "cancel" && job) {
-				setJob(await cancelGenerationJob(job.id, token));
+				setJob(await cancelGenerationJob(job.id, session));
 			} else if (details.source_id) {
 				setJob(
 					action === "expressive"
 						? await requestExpressiveGenerationJob(
 								details.source_id,
-								token,
+								session,
 								true,
 							)
-						: await regenerateGenerationJob(details.source_id, token),
+						: await regenerateGenerationJob(details.source_id, session),
 				);
 			}
 			setPending(null);
 		} catch (reason) {
-			if (reason instanceof ApiError && reason.status === 401) setToken(null);
+			if (reason instanceof ApiError && reason.status === 401) invalidateSession();
 			if (reason instanceof ApiError && reason.code === "DELETE_INCOMPLETE")
 				setDetails((previous) =>
 					previous ? { ...previous, deleting: true } : previous,
@@ -138,13 +138,13 @@ export default function BookOwnerActions({
 		}
 	}
 
-	if (!token)
+	if (!session)
 		return error ? (
 			<Text
 				accessibilityRole="alert"
 				style={{ color: colors.textSecondary, padding: 16 }}
 			>
-				{error} Sign in again using Owner controls.
+				{error} Sign in again to manage this book.
 			</Text>
 		) : null;
 	const disabled = busy || loading;

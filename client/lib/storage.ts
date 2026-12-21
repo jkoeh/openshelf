@@ -30,12 +30,15 @@ export function saveFontSize(size: number): void {
 	getStorage().set(KEYS.fontSize, size);
 }
 
-export function getSavedPlaybackRate(): number {
-	return getStorage().getNumber(KEYS.playbackRate) || 1.0;
+export function getSavedPlaybackRate(accountId?: string | null): number {
+	if (accountId === null) return 1.0;
+	return getStorage().getNumber(accountStorageKey(KEYS.playbackRate, accountId)) || 1.0;
 }
 
-export function savePlaybackRate(rate: number): void {
-	getStorage().set(KEYS.playbackRate, rate);
+export function savePlaybackRate(rate: number, accountId?: string | null): void {
+	if (accountId !== null) {
+		getStorage().set(accountStorageKey(KEYS.playbackRate, accountId), rate);
+	}
 }
 
 export function isSyncEnabled(): boolean {
@@ -59,12 +62,22 @@ export interface SavedBuildSelection {
 	updatedAt: string;
 }
 
-function progressKey(author: string, title: string, rendition: string, build: string): string {
-	return `progress:${author}/${title}/${rendition}/${build}`;
+function accountStorageKey(key: string, accountId?: string): string {
+	return accountId === undefined ? key : `account:${encodeURIComponent(accountId)}:${key}`;
 }
 
-function buildSelectionKey(author: string, title: string): string {
-	return `build-selection:${author}/${title}`;
+function progressKey(
+	author: string,
+	title: string,
+	rendition: string,
+	build: string,
+	accountId?: string,
+): string {
+	return accountStorageKey(`progress:${author}/${title}/${rendition}/${build}`, accountId);
+}
+
+function buildSelectionKey(author: string, title: string, accountId?: string): string {
+	return accountStorageKey(`build-selection:${author}/${title}`, accountId);
 }
 
 export function getSavedProgress(
@@ -72,8 +85,10 @@ export function getSavedProgress(
 	title: string,
 	rendition: string,
 	build: string,
+	accountId?: string | null,
 ): ReadingProgress | null {
-	const raw = getStorage().getString(progressKey(author, title, rendition, build));
+	if (accountId === null) return null;
+	const raw = getStorage().getString(progressKey(author, title, rendition, build, accountId));
 	if (!raw) return null;
 	try {
 		return JSON.parse(raw) as ReadingProgress;
@@ -88,15 +103,23 @@ export function saveProgress(
 	rendition: string,
 	build: string,
 	progress: ReadingProgress,
+	accountId?: string | null,
 ): void {
-	getStorage().set(progressKey(author, title, rendition, build), JSON.stringify(progress));
+	if (accountId !== null) {
+		getStorage().set(
+			progressKey(author, title, rendition, build, accountId),
+			JSON.stringify(progress),
+		);
+	}
 }
 
 export function getSavedBuildSelection(
 	author: string,
 	title: string,
+	accountId?: string | null,
 ): SavedBuildSelection | null {
-	const raw = getStorage().getString(buildSelectionKey(author, title));
+	if (accountId === null) return null;
+	const raw = getStorage().getString(buildSelectionKey(author, title, accountId));
 	if (!raw) return null;
 	try {
 		return JSON.parse(raw) as SavedBuildSelection;
@@ -109,6 +132,9 @@ export function saveBuildSelection(
 	author: string,
 	title: string,
 	selection: SavedBuildSelection,
+	accountId?: string | null,
 ): void {
-	getStorage().set(buildSelectionKey(author, title), JSON.stringify(selection));
+	if (accountId !== null) {
+		getStorage().set(buildSelectionKey(author, title, accountId), JSON.stringify(selection));
+	}
 }

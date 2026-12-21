@@ -9,12 +9,15 @@ import {
 	View,
 } from "react-native";
 import { discoveryColors } from "../constants/discovery";
+import { hasSameOriginApi } from "../constants/config";
+import { useOwner } from "../hooks/useOwner";
 import { useTheme } from "../hooks/useTheme";
-import { ApiError, verifyAdminIdentity } from "../lib/api";
+import { ApiError } from "../lib/api";
 
 type GoogleId = {
 	initialize: (options: {
 		client_id: string;
+		nonce: string;
 		auto_select: boolean;
 		callback: (response: { credential?: string }) => void;
 	}) => void;
@@ -66,13 +69,8 @@ function loadGoogleScript(): Promise<void> {
 	return scriptLoading;
 }
 
-export default function AdminSignIn({
-	token,
-	onToken,
-}: {
-	token: string | null;
-	onToken: (token: string | null) => void;
-}) {
+export default function AdminSignIn({ prompt = 0, onCancel }: { prompt?: number; onCancel?: () => void }) {
+	const { user, logoutPending, refreshSession, signIn, signOut } = useOwner();
 	const { colors, theme } = useTheme();
 	const palette = discoveryColors(theme, colors);
 	const [open, setOpen] = useState(false);
@@ -82,54 +80,60 @@ export default function AdminSignIn({
 	const [attempt, setAttempt] = useState(0);
 	const [buttonHost, setButtonHost] = useState<View | null>(null);
 	const triggerRef = useRef<View>(null);
+	const exchange = useRef(false);
+	const sameOrigin = hasSameOriginApi();
+	const openPrompt = useRef(prompt);
 
-	// biome-ignore lint/correctness/useExhaustiveDependencies: attempt explicitly restarts Google sign-in when Retry is pressed.
 	useEffect(() => {
-		if (!open || token || !clientId || !buttonHost) return;
+		if (prompt === openPrompt.current) return;
+		openPrompt.current = prompt;
+		setError("");
+		setOpen(true);
+	}, [prompt]);
+
+	// biome-ignore lint/correctness/useExhaustiveDependencies: Retry remounts the Google button with the current challenge.
+	useEffect(() => {
+		if (!open || user || logoutPending || !clientId || !buttonHost || !sameOrigin) return;
 		let current = true;
 		setLoading(true);
-		setBusy(false);
 		setError("");
-		loadGoogleScript()
-			.then(() => {
-				if (!current) return;
+		const element = buttonHost as unknown as HTMLElement;
+		element.replaceChildren();
+		Promise.all([loadGoogleScript(), refreshSession()])
+			.then(([, challenge]) => {
+				if (!current || challenge.user) return;
 				const google = window.google?.accounts?.id;
-				if (!google) throw new Error("Google sign-in is unavailable.");
-				const element = buttonHost as unknown as HTMLElement;
-				element.replaceChildren();
+				if (!google || !challenge.nonce) throw new Error("Google sign-in is unavailable.");
 				google.initialize({
 					client_id: clientId,
+					nonce: challenge.nonce,
 					auto_select: false,
 					callback: async ({ credential }) => {
-						if (!current) return;
+						if (!current || exchange.current) return;
 						if (!credential) {
-							setError(
-								"Google did not return a sign-in credential. Please try again.",
-							);
+							setError("Google did not return a sign-in credential. Please try again.");
 							return;
 						}
+						exchange.current = true;
 						setBusy(true);
 						setError("");
 						try {
-							await verifyAdminIdentity(credential);
-							if (current) {
-								onToken(credential);
-								setOpen(false);
-							}
+							await signIn(credential, challenge);
+							setOpen(false);
 						} catch (reason) {
 							if (current) {
-								setError(
-									reason instanceof ApiError && reason.status === 401
-										? "This Google account is not authorized. Please sign in with the owner account."
-										: reason instanceof ApiError && reason.status === 503
-											? "Owner sign-in is temporarily unavailable. Please try again later."
-											: reason instanceof ApiError && reason.status === 429
-												? "Too many sign-in attempts. Please wait a minute and try again."
-												: "Could not check your account. Check your connection and try again.",
-								);
+								const status = reason instanceof ApiError ? reason.status : 0;
+								const messages: Record<number, string> = {
+									401: "Google could not verify this sign-in. Please try again.",
+									403: "This sign-in request expired. Select Retry sign-in to continue.",
+									429: "Too many sign-in attempts. Please wait a minute and try again.",
+									503: "Sign-in is temporarily unavailable. Please try again later.",
+								};
+								setError(messages[status] ?? "Could not check your account. Check your connection and try again.");
 							}
 						} finally {
-							if (current) setBusy(false);
+							exchange.current = false;
+							setBusy(false);
 						}
 					},
 				});
@@ -137,254 +141,103 @@ export default function AdminSignIn({
 					theme: "outline",
 					size: "large",
 					text: "signin_with",
-					width: Math.min(320, element.clientWidth),
+					width: Math.max(200, Math.min(320, element.clientWidth)),
 				});
-				setLoading(false);
 			})
 			.catch(() => {
-				if (current) {
-					setLoading(false);
-					setError(
-						"Google sign-in could not load. Check your connection and retry.",
-					);
-				}
+				if (current) setError("Google sign-in could not load. Check your connection and retry.");
+			})
+			.finally(() => {
+				if (current) setLoading(false);
 			});
-		return () => {
-			current = false;
-		};
-	}, [open, token, onToken, buttonHost, attempt]);
+		return () => { current = false; };
+	}, [attempt, buttonHost, logoutPending, open, refreshSession, sameOrigin, signIn, user]);
 
 	useEffect(() => {
 		if (!open) return;
 		const previous = document.body.style.overflow;
 		document.body.style.overflow = "hidden";
-		return () => {
-			document.body.style.overflow = previous;
-		};
+		return () => { document.body.style.overflow = previous; };
 	}, [open]);
 
-	const close = () => setOpen(false);
-
+	const close = () => {
+		if (busy) return;
+		setOpen(false);
+		onCancel?.();
+	};
+	const doSignOut = async () => {
+		setBusy(true);
+		setError("");
+		try {
+			await signOut();
+			window.google?.accounts?.id?.disableAutoSelect();
+			setOpen(false);
+		} catch {
+			setError("Sign-out could not be confirmed. Check your connection and retry.");
+		} finally {
+			setBusy(false);
+		}
+	};
+	const buttonStyle = { minHeight: 44, justifyContent: "center" } as const;
+	const buttonText = { color: palette.primary, fontWeight: "600" } as const;
 	return (
-		<View style={{ alignItems: "flex-end", flexShrink: 0 }}>
+		<View style={{ flexShrink: 0 }}>
 			<Pressable
 				ref={triggerRef}
 				accessibilityRole="button"
-				accessibilityLabel="Owner controls"
-				onPress={() => {
-					setError("");
-					setBusy(false);
-					setOpen(true);
-				}}
-				style={{
-					minHeight: 44,
-					justifyContent: "center",
-					paddingHorizontal: 8,
-				}}
+				onPress={() => { setError(""); setOpen(true); }}
+				style={[buttonStyle, { paddingHorizontal: 8 }]}
 			>
-				<Text
-					style={{ color: palette.primary, fontSize: 14, fontWeight: "600" }}
-				>
-					{token ? "Owner ✓" : "Owner controls"}
-				</Text>
+				<Text style={buttonText}>{user || logoutPending ? "Account" : "Sign in"}</Text>
 			</Pressable>
 			<Modal
 				transparent
 				visible={open}
 				animationType="fade"
 				onRequestClose={close}
-				accessibilityLabel="Owner controls"
-				onDismiss={() =>
-					(triggerRef.current as unknown as HTMLElement | null)?.focus()
-				}
+				accessibilityLabel="OpenShelf account"
+				onDismiss={() => (triggerRef.current as unknown as HTMLElement | null)?.focus()}
 			>
-				<View
-					style={{
-						flex: 1,
-						justifyContent: "center",
-						alignItems: "center",
-						padding: 20,
-					}}
-				>
+				<View style={{ flex: 1, justifyContent: "center", alignItems: "center", padding: 20 }}>
 					<Pressable
 						accessible={false}
 						onPress={close}
 						testID="owner-modal-backdrop"
-						style={{
-							position: "absolute",
-							top: 0,
-							right: 0,
-							bottom: 0,
-							left: 0,
-							backgroundColor: "rgba(16, 33, 62, 0.48)",
-						}}
+						style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, backgroundColor: "rgba(16, 33, 62, 0.48)" }}
 					/>
-					<View
-						testID="owner-modal-card"
-						style={{
-							width: "100%",
-							maxWidth: 420,
-							maxHeight: "100%",
-							backgroundColor: palette.card,
-							borderRadius: 20,
-							borderWidth: 1,
-							borderColor: palette.border,
-						}}
-					>
-						<View
-							style={{
-								flexDirection: "row",
-								alignItems: "center",
-								justifyContent: "space-between",
-								paddingLeft: 24,
-								paddingRight: 12,
-								paddingTop: 12,
-							}}
-						>
-							<Text
-								accessibilityRole="header"
-								style={{ color: palette.text, fontSize: 22, fontWeight: "700" }}
-							>
-								Owner controls
+					<View testID="owner-modal-card" style={{ width: "100%", maxWidth: 420, maxHeight: "100%", backgroundColor: palette.card, borderRadius: 20, borderWidth: 1, borderColor: palette.border }}>
+						<View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingLeft: 24, paddingRight: 12, paddingTop: 12 }}>
+							<Text accessibilityRole="header" style={{ color: palette.text, fontSize: 22, fontWeight: "700" }}>
+								{user || logoutPending ? "OpenShelf account" : "Sign in to OpenShelf"}
 							</Text>
-							<Pressable
-								accessibilityRole="button"
-								accessibilityLabel="Close owner controls"
-								onPress={close}
-								style={{
-									width: 44,
-									height: 44,
-									alignItems: "center",
-									justifyContent: "center",
-								}}
-							>
+							<Pressable accessibilityRole="button" accessibilityLabel="Close account" onPress={close} disabled={busy} style={[buttonStyle, { alignItems: "center", width: 44 }]}>
 								<X size={22} color={palette.muted} />
 							</Pressable>
 						</View>
-						<ScrollView
-							style={{ flexShrink: 1 }}
-							contentContainerStyle={{ padding: 24, paddingTop: 12 }}
-						>
-							{token ? (
+						<ScrollView style={{ flexShrink: 1 }} contentContainerStyle={{ padding: 24, paddingTop: 12, gap: 12 }}>
+							{user || logoutPending ? (
 								<>
-									<Text style={{ color: palette.muted, lineHeight: 20 }}>
-										Signed in as johnkoeh@gmail.com. Manage jobs from search
-										results, or regenerate and delete from a book's detail page.
-									</Text>
-									<Pressable
-										accessibilityRole="button"
-										onPress={() => {
-											window.google?.accounts?.id?.disableAutoSelect();
-											onToken(null);
-											setOpen(false);
-										}}
-										style={{ minHeight: 44, justifyContent: "center" }}
-									>
-										<Text style={{ color: palette.primary, fontWeight: "600" }}>
-											Sign out
-										</Text>
+									{user && <Text style={{ color: palette.muted, lineHeight: 20 }}>Signed in as {user.email}.</Text>}
+									{user?.admin && <Text style={{ color: palette.muted, lineHeight: 20 }}>Manage public jobs from search results and published books from their detail pages.</Text>}
+									<Pressable accessibilityRole="button" onPress={() => void doSignOut()} disabled={busy} style={buttonStyle}>
+										<Text style={buttonText}>{busy ? "Signing out…" : logoutPending ? "Retry sign-out" : "Sign out"}</Text>
 									</Pressable>
 								</>
-							) : clientId ? (
+							) : clientId && sameOrigin ? (
 								<>
-									<Text
-										style={{
-											color: palette.muted,
-											lineHeight: 20,
-											marginBottom: 12,
-										}}
-									>
-										Sign in with the owner Google account to manage jobs and
-										request expressive audio.
-									</Text>
-									<View
-										ref={setButtonHost}
-										accessibilityLabel="Google sign-in button"
-										style={{
-											minHeight: 44,
-											alignItems: "center",
-											pointerEvents: busy ? "none" : "auto",
-										}}
-									/>
-									{loading && (
-										<View
-											style={{
-												flexDirection: "row",
-												gap: 10,
-												alignItems: "center",
-												marginTop: 8,
-											}}
-										>
-											<ActivityIndicator color={palette.primary} />
-											<Text
-												accessibilityLiveRegion="polite"
-												style={{ color: palette.muted }}
-											>
-												Loading Google sign-in…
-											</Text>
-										</View>
-									)}
-									{busy && (
-										<Text
-											accessibilityLiveRegion="polite"
-											style={{ color: palette.muted, marginTop: 8 }}
-										>
-											Checking account…
-										</Text>
-									)}
+									<Text style={{ color: palette.muted, lineHeight: 20 }}>Sign in with Google to import a document or open My books.</Text>
+									<View ref={setButtonHost} accessibilityLabel="Google sign-in button" style={{ minHeight: 44, alignItems: "center", pointerEvents: busy ? "none" : "auto" }} />
+									{(loading || busy) && <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}><ActivityIndicator color={palette.primary} /><Text accessibilityLiveRegion="polite" style={{ color: palette.muted }}>{busy ? "Checking account." : "Loading Google sign-in."}</Text></View>}
 								</>
 							) : (
-								<>
-									<Text
-										style={{
-											color: palette.text,
-											fontSize: 16,
-											fontWeight: "600",
-											marginBottom: 8,
-										}}
-									>
-										Owner sign-in is unavailable
-									</Text>
-									<Text style={{ color: palette.muted, lineHeight: 22 }}>
-										Google sign-in has not been enabled for this site yet.
-										Please try again once setup is complete.
-									</Text>
-									<Pressable
-										accessibilityRole="button"
-										onPress={close}
-										style={{
-											minHeight: 44,
-											justifyContent: "center",
-											marginTop: 12,
-										}}
-									>
-										<Text style={{ color: palette.primary, fontWeight: "600" }}>
-											Close
-										</Text>
-									</Pressable>
-								</>
-							)}
-							{!!error && (
-								<Text
-									accessibilityRole="alert"
-									style={{ color: palette.text, marginTop: 8 }}
-								>
-									{error}
+								<Text style={{ color: palette.muted, lineHeight: 22 }}>
+									{sameOrigin ? "Google sign-in is unavailable on this site." : "Sign-in and document imports require the OpenShelf API on this site's address."}
 								</Text>
 							)}
-							{!!error && clientId && !busy && (
-								<Pressable
-									accessibilityRole="button"
-									onPress={() => setAttempt((value) => value + 1)}
-									style={{
-										minHeight: 44,
-										justifyContent: "center",
-										marginTop: 8,
-									}}
-								>
-									<Text style={{ color: palette.primary, fontWeight: "600" }}>
-										Retry sign-in
-									</Text>
+							{!!error && <Text accessibilityRole="alert" style={{ color: palette.text }}>{error}</Text>}
+							{!!error && !logoutPending && !busy && (
+								<Pressable accessibilityRole="button" onPress={() => setAttempt((value) => value + 1)} style={buttonStyle}>
+									<Text style={buttonText}>Retry sign-in</Text>
 								</Pressable>
 							)}
 						</ScrollView>

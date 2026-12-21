@@ -1,7 +1,7 @@
 import { setAudioModeAsync, useAudioPlayer, useAudioPlayerStatus } from "expo-audio";
 import { useLocalSearchParams } from "expo-router";
 import { List, Type } from "lucide-react-native";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ActivityIndicator, AppState, Platform, Pressable, ScrollView, Text, View } from "react-native";
 import AudioPlayerBar, { nextRate } from "../../../components/AudioPlayerBar";
 import ChapterDropdown from "../../../components/ChapterDropdown";
@@ -10,7 +10,8 @@ import ReadingPane from "../../../components/ReadingPane";
 import SettingsPanel from "../../../components/SettingsPanel";
 import { useSyncEngine } from "../../../hooks/useSyncEngine";
 import { useTheme } from "../../../hooks/useTheme";
-import { audioUrl, fetchBook, fetchBookBuilds, fetchSection } from "../../../lib/api";
+import { useUploadedBookGate } from "../../../hooks/useUploadedBookGate";
+import { ApiError, audioUrl, fetchBook, fetchBookBuilds, fetchSection } from "../../../lib/api";
 import {
   nextAutoplaySectionAfterFinish,
   shouldPlayPendingSection,
@@ -20,6 +21,7 @@ import { selectRendition } from "../../../lib/renditions";
 import {
   getSavedFontSize,
   getSavedPlaybackRate,
+  getSavedProgress,
   isSyncEnabled as getIsSyncEnabled,
   saveFontSize,
   savePlaybackRate,
@@ -28,24 +30,65 @@ import {
 import type { BookBuildsResponse, Manifest, SectionResponse } from "../../../types";
 
 export default function ReaderPage() {
-  const {
+  const params = useLocalSearchParams<ReaderParams>();
+  const uploaded = params.author === "user-book";
+  const { ready, accountId } = useUploadedBookGate(uploaded);
+  const started = useRef<string | null>(null);
+  if (!ready) return null;
+  const routeKey = JSON.stringify([
+    params.author,
+    params.title,
+    params.rendition,
+    params.build,
+    params.section,
+  ]);
+  return (
+    <BookReader
+      key={JSON.stringify([routeKey, uploaded ? accountId : undefined])}
+      params={params}
+      accountId={uploaded ? accountId : undefined}
+      mayAutoplay={() => {
+        if (!uploaded) return true;
+        if (started.current === routeKey) return false;
+        started.current = routeKey;
+        return true;
+      }}
+    />
+  );
+}
+
+type ReaderParams = {
+  author: string;
+  title: string;
+  section?: string;
+  time?: string;
+  autoplay?: string;
+  resume?: string;
+  rendition?: string;
+  build?: string;
+};
+
+function BookReader({
+  params: {
     author,
     title,
     section: sectionParam,
     time: timeParam,
     autoplay,
+    resume,
     rendition: renditionParam,
     build: buildParam,
-  } = useLocalSearchParams<{
-    author: string;
-    title: string;
-    section?: string;
-    time?: string;
-    autoplay?: string;
-    rendition?: string;
-    build?: string;
-  }>();
+  },
+  accountId,
+  mayAutoplay,
+}: {
+  params: ReaderParams;
+  accountId?: string | null;
+  mayAutoplay: () => boolean;
+}) {
   const { colors } = useTheme();
+  const uploaded = author === "user-book";
+  const credentials = uploaded ? (accountId ? "same-origin" : "omit") : undefined;
 
   const [manifest, setManifest] = useState<Manifest | null>(null);
   const [buildSelection, setBuildSelection] = useState<BookBuildsResponse | null>(null);
@@ -56,28 +99,20 @@ export default function ReaderPage() {
     rendition: string;
     build: string;
   } | null>(null);
-  const [currentChapter, setCurrentChapter] = useState(
-    sectionParam ? Number.parseInt(sectionParam, 10) : 1,
-  );
+  const [chapterOverride, setCurrentChapter] = useState<number | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [accessDenied, setAccessDenied] = useState(false);
   const [fontSize, setFontSize] = useState(getSavedFontSize);
   const [showChapters, setShowChapters] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
-  const [rate, setRate] = useState(getSavedPlaybackRate);
+  const [rate, setRate] = useState(() => getSavedPlaybackRate(accountId));
   const [syncEnabled] = useState(getIsSyncEnabled);
   const scrollRef = useRef<ScrollView>(null);
   const initialAutoplayDone = useRef(false);
   const pendingAutoplaySection = useRef<number | null>(null);
   const handledFinishKey = useRef<string | null>(null);
 
-  // Audio player
-  const audioSrc =
-    author && title && pinnedBuild?.section === currentChapter
-      ? audioUrl(author, title, currentChapter, pinnedBuild.rendition, pinnedBuild.build)
-      : null;
-  const player = useAudioPlayer(audioSrc, { updateInterval: 50, crossOrigin: "anonymous" });
-  const status = useAudioPlayerStatus(player);
   const activeRendition = useMemo(
     () => (manifest ? selectRendition(manifest, renditionParam) : null),
     [manifest, renditionParam],
@@ -102,6 +137,24 @@ export default function ReaderPage() {
     ? (activeBuild?.sections ?? [])
     : (activeRendition?.rendition.sections ?? []);
   const totalChapters = activeChapters.length;
+  const renditionKey = activeRendition?.key;
+  const progress = useMemo(
+    () =>
+      uploaded && resume === "1" && author && title && renditionKey && resolvedBuild
+        ? getSavedProgress(author, title, renditionKey, resolvedBuild, accountId)
+        : null,
+    [uploaded, resume, author, title, renditionKey, resolvedBuild, accountId],
+  );
+  const currentChapter =
+    chapterOverride ?? progress?.section ?? (Number.parseInt(sectionParam ?? "", 10) || 1);
+  const resumeTime = uploaded ? progress?.audioTime : Number.parseFloat(timeParam ?? "");
+
+  const audioSrc =
+    !accessDenied && author && title && pinnedBuild?.section === currentChapter
+      ? audioUrl(author, title, currentChapter, pinnedBuild.rendition, pinnedBuild.build)
+      : null;
+  const player = useAudioPlayer(audioSrc, { updateInterval: 50, crossOrigin: "anonymous" });
+  const status = useAudioPlayerStatus(player);
 
   // Sync engine — reads player.currentTime directly via rAF, not via status
   const sync = useSyncEngine(
@@ -118,14 +171,24 @@ export default function ReaderPage() {
   useEffect(() => {
     setAudioModeAsync({
       playsInSilentMode: true,
-      shouldPlayInBackground: true,
+      shouldPlayInBackground: !uploaded,
       interruptionMode: "doNotMix",
     });
-  }, []);
+  }, [uploaded]);
+
+  useLayoutEffect(() => {
+    if (!uploaded || Platform.OS !== "web" || typeof window === "undefined") return;
+    const stop = () => player.remove();
+    window.addEventListener("pagehide", stop);
+    return () => {
+      window.removeEventListener("pagehide", stop);
+      stop();
+    };
+  }, [player, uploaded]);
 
   // Set lock screen metadata when manifest loads
   useEffect(() => {
-    if (!manifest || !status.isLoaded) return;
+    if (uploaded || !manifest || !status.isLoaded) return;
     const chInfo = activeChapters.find((section) => section.sequence === currentChapter);
     player.setActiveForLockScreen(true, {
       title: chInfo ? sectionDisplayTitle(chInfo) : manifest.title,
@@ -139,11 +202,11 @@ export default function ReaderPage() {
         // Player may already be released by expo-audio during source switches/unmount.
       }
     };
-  }, [manifest, activeChapters, currentChapter, status.isLoaded, player]);
+  }, [uploaded, manifest, activeChapters, currentChapter, status.isLoaded, player]);
 
   // Keyboard shortcuts (web only)
   useEffect(() => {
-    if (Platform.OS !== "web") return;
+    if (Platform.OS !== "web" || (uploaded && !audioSrc)) return;
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
       if (e.key === " ") {
@@ -160,7 +223,7 @@ export default function ReaderPage() {
     };
     document.addEventListener("keydown", handleKeyDown);
     return () => document.removeEventListener("keydown", handleKeyDown);
-  }, [player, status.playing, status.currentTime, status.duration]);
+  }, [player, status.playing, status.currentTime, status.duration, uploaded, audioSrc]);
 
   // Set playback rate when player loads or rate changes
   useEffect(() => {
@@ -172,15 +235,14 @@ export default function ReaderPage() {
   // Seek to saved time on initial load (continue from progress)
   const initialSeekDone = useRef(false);
   useEffect(() => {
-    if (timeParam && status.isLoaded && !initialSeekDone.current) {
+    if (resumeTime && status.isLoaded && audioSrc && !initialSeekDone.current) {
       initialSeekDone.current = true;
-      const t = Number.parseFloat(timeParam);
-      if (!Number.isNaN(t) && t > 0) {
-        player.seekTo(t);
-        player.play();
+      if (resumeTime > 0) {
+        player.seekTo(resumeTime);
+        if (mayAutoplay()) player.play();
       }
     }
-  }, [timeParam, status.isLoaded, player]);
+  }, [resumeTime, status.isLoaded, audioSrc, player, mayAutoplay]);
 
   // Auto-play on first load if autoplay param is set
   useEffect(() => {
@@ -192,9 +254,9 @@ export default function ReaderPage() {
       !initialAutoplayDone.current
     ) {
       initialAutoplayDone.current = true;
-      player.play();
+      if (mayAutoplay()) player.play();
     }
-  }, [autoplay, status.isLoaded, audioSrc, pinnedBuild?.section, currentChapter, player]);
+  }, [autoplay, status.isLoaded, audioSrc, pinnedBuild?.section, currentChapter, player, mayAutoplay]);
 
   // Auto-advance to next chapter when audio finishes
   useEffect(() => {
@@ -239,7 +301,7 @@ export default function ReaderPage() {
   // Fetch manifest.
   useEffect(() => {
     if (!author || !title) return;
-    let cancelled = false;
+    const controller = new AbortController();
     setLoading(true);
     setError(null);
     setManifest(null);
@@ -247,48 +309,48 @@ export default function ReaderPage() {
     setBuildSelectionLoaded(false);
     setChapterData(null);
     setPinnedBuild(null);
-    fetchBook(author, title)
+    fetchBook(author, title, false, controller.signal, credentials)
       .then((data) => {
-        if (!cancelled) setManifest(data);
+        if (!controller.signal.aborted) setManifest(data);
       })
       .catch((e) => {
-        if (!cancelled) {
-          setError(e instanceof Error ? e.message : "Failed to load book");
+        if (!controller.signal.aborted) {
+          setError(uploaded ? "Book not found" : e instanceof Error ? e.message : "Failed to load book");
           setLoading(false);
         }
       });
 
-    return () => {
-      cancelled = true;
-    };
-  }, [author, title]);
+    return () => controller.abort();
+  }, [author, title, uploaded, credentials]);
 
   useEffect(() => {
     if (!author || !title) return;
-    let cancelled = false;
+    const controller = new AbortController();
     setBuildSelection(null);
     setBuildSelectionLoaded(!requiresBuildSelection);
 
     if (requiresBuildSelection) {
-      fetchBookBuilds(author, title)
+      fetchBookBuilds(author, title, controller.signal, credentials)
         .then((data) => {
-          if (!cancelled) setBuildSelection(data);
+          if (!controller.signal.aborted) setBuildSelection(data);
         })
         .catch((e) => {
-          if (!cancelled) {
+          if (!controller.signal.aborted) {
+            if (uploaded && e instanceof ApiError && [401, 403, 404].includes(e.status)) {
+              setManifest(null);
+              setAccessDenied(true);
+            }
             setError(e instanceof Error ? e.message : "Failed to load build selection");
             setLoading(false);
           }
         })
         .finally(() => {
-          if (!cancelled) setBuildSelectionLoaded(true);
+          if (!controller.signal.aborted) setBuildSelectionLoaded(true);
         });
     }
 
-    return () => {
-      cancelled = true;
-    };
-  }, [author, title, requiresBuildSelection]);
+    return () => controller.abort();
+  }, [author, title, requiresBuildSelection, uploaded, credentials]);
 
   useEffect(() => {
     if (manifest && !activeRendition) {
@@ -307,36 +369,57 @@ export default function ReaderPage() {
 
   // Fetch chapter text when chapter changes
   useEffect(() => {
-    if (!author || !title || !manifest || !activeRendition) return;
+    if (accessDenied || !author || !title || !manifest || !renditionKey) return;
     if (requiresBuildSelection && !buildSelectionLoaded) return;
     if (requiresBuildSelection && !activeBuild) return;
     if (!resolvedBuild) return;
+    const controller = new AbortController();
     setLoading(true);
     setError(null);
-    const rendition = activeRendition.key;
-    setPinnedBuild({ section: currentChapter, rendition, build: resolvedBuild });
-    fetchSection(author, title, currentChapter, rendition, resolvedBuild)
+    setChapterData(null);
+    const pin = { section: currentChapter, rendition: renditionKey, build: resolvedBuild };
+    if (!uploaded) setPinnedBuild(pin);
+    fetchSection(
+      author, title, currentChapter, renditionKey, resolvedBuild, controller.signal, credentials,
+    )
       .then((data) => {
+        if (controller.signal.aborted) return;
         setChapterData(data);
+        if (uploaded) setPinnedBuild(pin);
         scrollRef.current?.scrollTo({ y: 0, animated: false });
       })
-      .catch((e) => setError(e instanceof Error ? e.message : "Failed to load section"))
-      .finally(() => setLoading(false));
+      .catch((e) => {
+        if (controller.signal.aborted) return;
+        if (uploaded && e instanceof ApiError && [401, 403, 404].includes(e.status)) {
+          setManifest(null);
+          setChapterData(null);
+          setPinnedBuild(null);
+          setAccessDenied(true);
+        }
+        setError(e instanceof Error ? e.message : "Failed to load section");
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoading(false);
+      });
+    return () => controller.abort();
   }, [
     author,
     title,
     manifest,
-    activeRendition,
+    renditionKey,
     currentChapter,
     requiresBuildSelection,
     buildSelectionLoaded,
     activeBuild,
     resolvedBuild,
+    uploaded,
+    accessDenied,
+    credentials,
   ]);
 
   // Save progress every 10s while playing
   useEffect(() => {
-    if (!author || !title || !pinnedBuild || !status.playing) return;
+    if (!author || !title || !pinnedBuild || pinnedBuild.section !== currentChapter || !status.playing) return;
     const interval = setInterval(() => {
       saveProgress(
         author,
@@ -348,14 +431,15 @@ export default function ReaderPage() {
           audioTime: status.currentTime,
           updatedAt: new Date().toISOString(),
         },
+        accountId,
       );
     }, 10000);
     return () => clearInterval(interval);
-  }, [author, title, pinnedBuild, currentChapter, status.playing, status.currentTime]);
+  }, [author, title, pinnedBuild, currentChapter, status.playing, status.currentTime, accountId]);
 
   // Save progress on chapter change
   useEffect(() => {
-    if (!author || !title || !pinnedBuild || status.currentTime <= 0) return;
+    if (!author || !title || !pinnedBuild || pinnedBuild.section !== currentChapter || status.currentTime <= 0) return;
     saveProgress(
       author,
       title,
@@ -366,13 +450,20 @@ export default function ReaderPage() {
         audioTime: status.currentTime,
         updatedAt: new Date().toISOString(),
       },
+      accountId,
     );
-  }, [author, title, pinnedBuild, currentChapter, status.currentTime]);
+  }, [author, title, pinnedBuild, currentChapter, status.currentTime, accountId]);
 
   // Save progress when app goes to background
   useEffect(() => {
     const sub = AppState.addEventListener("change", (nextState) => {
-      if (nextState !== "active" && author && title && pinnedBuild) {
+      if (
+        nextState !== "active" &&
+        author &&
+        title &&
+        pinnedBuild?.section === currentChapter &&
+        status.currentTime > 0
+      ) {
         saveProgress(
           author,
           title,
@@ -383,11 +474,12 @@ export default function ReaderPage() {
             audioTime: status.currentTime,
             updatedAt: new Date().toISOString(),
           },
+          accountId,
         );
       }
     });
     return () => sub.remove();
-  }, [author, title, pinnedBuild, currentChapter, status.currentTime]);
+  }, [author, title, pinnedBuild, currentChapter, status.currentTime, accountId]);
 
   const handleFontSizeChange = useCallback((size: number) => {
     setFontSize(size);
@@ -441,11 +533,22 @@ export default function ReaderPage() {
   const handleRateChange = useCallback(() => {
     const newRate = nextRate(rate);
     setRate(newRate);
-    savePlaybackRate(newRate);
+    savePlaybackRate(newRate, accountId);
     if (status.isLoaded) {
       player.setPlaybackRate(newRate);
     }
-  }, [rate, player, status.isLoaded]);
+  }, [rate, player, status.isLoaded, accountId]);
+
+  if (uploaded && (accessDenied || (error && !manifest))) {
+    return (
+      <View style={{ flex: 1, backgroundColor: colors.background }}>
+        <Header showBack />
+        <View style={{ flex: 1, alignItems: "center", justifyContent: "center" }}>
+          <Text accessibilityRole="alert" style={{ color: colors.textSecondary }}>Book not found</Text>
+        </View>
+      </View>
+    );
+  }
 
   if (!author || !title) {
     return (
