@@ -28,6 +28,11 @@ capture in the selected tab when invoked. It requires no site access outside
 that gesture. Both tools hand off through the system clipboard, which other
 apps and devices may be able to read. No source script sends data to OpenShelf.
 
+Serve the extension popup as `popup.txt` to avoid Pages HTML redirects and
+injected scripts. The download must contain the unchanged template under the
+manifest's `popup.html` name. Reject redirects and HTML fallback pages when
+loading any capture asset.
+
 Paste the capture into the signed-in form and open the review. Plain-text paste
 splits paragraphs at blank lines. Add a table with an explicit tab or pipe
 delimiter, a header row, and an equal number of cells on each row. Empty data

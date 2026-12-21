@@ -1,5 +1,5 @@
 import { readFile } from "node:fs/promises";
-import { expect, test, type Page } from "@playwright/test";
+import { type Page, expect, test } from "@playwright/test";
 import { strFromU8, unzipSync } from "fflate";
 import type { ArticleCapture } from "../../lib/article-capture";
 
@@ -109,6 +109,16 @@ test("bookmarklet captures only visible rendered article text and saves reviewed
 	const manifest = JSON.parse(strFromU8(files["manifest.json"]));
 	expect(manifest.permissions).toEqual(["activeTab", "scripting", "clipboardWrite"]);
 	expect(manifest).not.toHaveProperty("host_permissions");
+	expect(manifest.action.default_popup).toBe("popup.html");
+	expect(strFromU8(files["popup.html"])).toBe(
+		await readFile("public/article-capture/popup.txt", "utf8"),
+	);
+	expect(Object.keys(files).sort()).toEqual([
+		"capture.js",
+		"manifest.json",
+		"popup.html",
+		"popup.js",
+	]);
 	expect(decodeURIComponent(href)).toContain(strFromU8(files["capture.js"]));
 
 	const source = await context.newPage();

@@ -6,7 +6,9 @@ async function loadAsset(name: string): Promise<string> {
 		credentials: "same-origin",
 		redirect: "error",
 	});
-	if (!response.ok) throw new Error("Capture tools are unavailable. Paste the article text.");
+	if (!response.ok || response.headers.get("content-type")?.toLowerCase().startsWith("text/html")) {
+		throw new Error("Capture tools are unavailable. Paste the article text.");
+	}
 	return response.text();
 }
 
@@ -37,9 +39,13 @@ export function bookmarkletUrl(script: string): string {
 
 export async function downloadCaptureExtension(script: string): Promise<void> {
 	const { strToU8, zipSync } = await import("fflate");
-	const files = ["manifest.json", "popup.html", "popup.js"];
+	// Pages redirects .html requests and can inject scripts into served pages.
+	const files = ["manifest.json", "popup.txt", "popup.js"];
 	const entries = await Promise.all(
-		files.map(async (name) => [name, strToU8(await loadAsset(name))]),
+		files.map(async (name) => [
+			name === "popup.txt" ? "popup.html" : name,
+			strToU8(await loadAsset(name)),
+		]),
 	);
 	const archive = zipSync({ ...Object.fromEntries(entries), [captureScript]: strToU8(script) });
 	const url = URL.createObjectURL(new Blob([new Uint8Array(archive)], { type: "application/zip" }));
