@@ -1,6 +1,3 @@
-export default function AdminSignIn(_props: {
-	token: string | null;
-	onToken: (token: string | null) => void;
-}) {
+export default function AdminSignIn(_props: { prompt?: number; onCancel?: () => void }) {
 	return null;
 }

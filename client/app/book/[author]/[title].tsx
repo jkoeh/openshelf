@@ -8,14 +8,23 @@ import {
 	Play,
 } from "lucide-react-native";
 import { useEffect, useState } from "react";
-import { ActivityIndicator, Image, Pressable, ScrollView, Text, View } from "react-native";
+import {
+	ActivityIndicator,
+	Image,
+	Linking,
+	Platform,
+	Pressable,
+	ScrollView,
+	Text,
+	View,
+} from "react-native";
 import ChapterList from "../../../components/ChapterList";
 import AdminSignIn from "../../../components/AdminSignIn";
 import BookOwnerActions from "../../../components/BookOwnerActions";
-import { useOwner } from "../../../hooks/useOwner";
 import Header from "../../../components/Header";
 import { useTheme } from "../../../hooks/useTheme";
-import { coverUrl, fetchBook, fetchBookBuilds } from "../../../lib/api";
+import { useUploadedBookGate } from "../../../hooks/useUploadedBookGate";
+import { coverUrl, epubUrl, fetchBook, fetchBookBuilds } from "../../../lib/api";
 import { formatDuration, stringToHue } from "../../../lib/format";
 import { selectRendition } from "../../../lib/renditions";
 import {
@@ -40,19 +49,52 @@ function formatUploadedAt(value?: string) {
 }
 
 export default function BookDetailPage() {
-	const { author, title, rendition, build } = useLocalSearchParams<{
-		author: string;
-		title: string;
-		rendition?: string;
-		build?: string;
-	}>();
+	const params = useLocalSearchParams<BookDetailParams>();
+	const uploaded = params.author === "user-book";
+	const { ready, accountId } = useUploadedBookGate(uploaded);
+	const { colors } = useTheme();
+	const detail = ready ? (
+		<BookDetail
+			key={JSON.stringify([params.author, params.title, uploaded ? accountId : undefined])}
+			params={params}
+			accountId={uploaded ? accountId : undefined}
+		/>
+	) : (
+		<ActivityIndicator style={{ flex: 1 }} color={colors.primary} />
+	);
+	return uploaded ? (
+		<View style={{ flex: 1, backgroundColor: colors.background }}>
+			<Header showBack rightElement={<AdminSignIn />} />
+			{detail}
+		</View>
+	) : (
+		detail
+	);
+}
+
+type BookDetailParams = {
+	author: string;
+	title: string;
+	rendition?: string;
+	build?: string;
+};
+
+function BookDetail({
+	params: { author, title, rendition, build },
+	accountId,
+}: {
+	params: BookDetailParams;
+	accountId?: string | null;
+}) {
 	const { colors } = useTheme();
 	const router = useRouter();
-	const { token, setToken } = useOwner();
+	const uploaded = author === "user-book";
+	const credentials = uploaded ? (accountId ? "same-origin" : "omit") : undefined;
 	const [refreshVersion, setRefreshVersion] = useState(0);
-	const ownerSignIn = <AdminSignIn token={token} onToken={setToken} />;
+	const legacyHeader = uploaded ? null : <Header showBack rightElement={<AdminSignIn />} />;
+	const legacyErrorHeader = uploaded ? null : <Header title="Error" showBack rightElement={<AdminSignIn />} />;
 	const [manifest, setManifest] = useState<Manifest | null>(null);
-	const ownerActions = author && title ? <BookOwnerActions key={`${author}/${title}`}
+	const ownerActions = !uploaded && author && title ? <BookOwnerActions key={`${author}/${title}`}
 		author={author} title={title} bookTitle={manifest?.title ?? title}
 		onDeleted={() => router.replace({ pathname: "/", params: { refresh: String(Date.now()) } })}
 		onRefresh={() => setRefreshVersion((value) => value + 1)} /> : null;
@@ -66,42 +108,42 @@ export default function BookDetailPage() {
 
 	useEffect(() => {
 		if (!author || !title) return;
-		let cancelled = false;
+		const controller = new AbortController();
 		setLoading(true);
 		setError(null);
 		setManifest(null);
 		setBuilds(null);
-		const saved = getSavedBuildSelection(author, title);
+		const saved = getSavedBuildSelection(author, title, accountId);
 		setSelectedRenditionKey(saved?.rendition ?? rendition ?? null);
 		setSelectedBuildId(saved?.build ?? build ?? null);
 		setSelectedEngine(null);
 		setRenditionSelectorOpen(false);
-		fetchBook(author, title, refreshVersion > 0)
+		fetchBook(author, title, refreshVersion > 0, controller.signal, credentials)
 			.then((data) => {
-				if (!cancelled) setManifest(data);
+				if (!controller.signal.aborted) setManifest(data);
 			})
 			.catch((e) => {
-				if (!cancelled) setError(e instanceof Error ? e.message : "Failed to load");
+				if (!controller.signal.aborted) {
+					setError(uploaded ? "Book not found" : e instanceof Error ? e.message : "Failed to load");
+				}
 			})
 			.finally(() => {
-				if (!cancelled) setLoading(false);
+				if (!controller.signal.aborted) setLoading(false);
 			});
-		fetchBookBuilds(author, title)
+		fetchBookBuilds(author, title, controller.signal, credentials)
 			.then((data) => {
-				if (!cancelled) setBuilds(data);
+				if (!controller.signal.aborted) setBuilds(data);
 			})
 			.catch(() => {
-				if (!cancelled) setBuilds(null);
+				if (!controller.signal.aborted) setBuilds(null);
 			});
-		return () => {
-			cancelled = true;
-		};
-	}, [author, title, rendition, build, refreshVersion]);
+		return () => controller.abort();
+	}, [author, title, rendition, build, refreshVersion, uploaded, accountId, credentials]);
 
 	if (loading) {
 		return (
 			<View style={{ flex: 1, backgroundColor: colors.background }}>
-				<Header showBack rightElement={ownerSignIn} />
+				{legacyHeader}
 				<ActivityIndicator style={{ flex: 1 }} color={colors.primary} />
 			</View>
 		);
@@ -110,7 +152,7 @@ export default function BookDetailPage() {
 	if (error || !manifest || !author || !title) {
 		return (
 			<View style={{ flex: 1, backgroundColor: colors.background }}>
-				<Header title="Error" showBack rightElement={ownerSignIn} />
+				{legacyErrorHeader}
 				{ownerActions}
 				<View style={{ flex: 1, alignItems: "center", justifyContent: "center" }}>
 					<Text style={{ color: colors.textSecondary, fontSize: 17 }}>
@@ -127,7 +169,7 @@ export default function BookDetailPage() {
 	if (!selected) {
 		return (
 			<View style={{ flex: 1, backgroundColor: colors.background }}>
-				<Header title="Error" showBack rightElement={ownerSignIn} />
+				{legacyErrorHeader}
 				{ownerActions}
 				<View style={{ flex: 1, alignItems: "center", justifyContent: "center" }}>
 					<Text style={{ color: colors.textSecondary, fontSize: 17 }}>
@@ -148,7 +190,7 @@ export default function BookDetailPage() {
 	const activeDuration =
 		activeBuild?.total_duration_seconds ?? selected.rendition.total_duration_seconds;
 	const activeChapters = activeBuild?.sections ?? selected.rendition.sections;
-	const progress = getSavedProgress(author, title, selected.key, activeBuildId);
+	const progress = getSavedProgress(author, title, selected.key, activeBuildId, accountId);
 	const selectionGroups = builds
 		? Object.entries(builds.renditions).reduce<
 				{
@@ -198,11 +240,12 @@ export default function BookDetailPage() {
 		setSelectedBuildId(option.build);
 		setSelectedEngine(option.engine);
 		setRenditionSelectorOpen(false);
-		saveBuildSelection(author, title, {
-			rendition: renditionKey,
-			build: option.build,
-			updatedAt: new Date().toISOString(),
-		});
+		saveBuildSelection(
+			author,
+			title,
+			{ rendition: renditionKey, build: option.build, updatedAt: new Date().toISOString() },
+			accountId,
+		);
 	};
 
 	const readUrl = (params: Record<string, string | number> = {}) => {
@@ -216,7 +259,7 @@ export default function BookDetailPage() {
 
 	return (
 		<View style={{ flex: 1, backgroundColor: colors.background }}>
-			<Header showBack rightElement={ownerSignIn} />
+			{legacyHeader}
 			<ScrollView contentContainerStyle={{ paddingBottom: 40 }}>
 				{ownerActions}
 				{/* Hero — book cover + metadata */}
@@ -515,9 +558,12 @@ export default function BookDetailPage() {
 				<View style={{ paddingHorizontal: 20, gap: 10, marginBottom: 24 }}>
 					{progress ? (
 						<Pressable
+							accessibilityRole="button"
 							onPress={() =>
 								router.push(
-									readUrl({ section: progress.section, time: progress.audioTime }),
+									readUrl(
+										uploaded ? { resume: 1 } : { section: progress.section, time: progress.audioTime },
+									),
 								)
 							}
 							style={{
@@ -537,6 +583,7 @@ export default function BookDetailPage() {
 						</Pressable>
 					) : null}
 					<Pressable
+						accessibilityRole="button"
 						onPress={() => router.push(readUrl({ autoplay: 1 }))}
 						style={{
 							backgroundColor: progress ? colors.surface : colors.primary,
@@ -565,6 +612,7 @@ export default function BookDetailPage() {
 					</Pressable>
 					<View style={{ flexDirection: "row", gap: 10 }}>
 						<Pressable
+							accessibilityRole="button"
 							onPress={() => router.push(readUrl())}
 							style={{
 								flex: 1,
@@ -582,6 +630,30 @@ export default function BookDetailPage() {
 						</Pressable>
 
 					</View>
+					{uploaded ? (
+						<Pressable
+							accessibilityRole="link"
+							onPress={() => {
+								const url = epubUrl(author, title);
+								const downloadUrl = Platform.OS === "web" ? new URL(url, window.location.href).href : url;
+								void Linking.openURL(downloadUrl);
+							}}
+							style={{
+								backgroundColor: colors.surface,
+								borderRadius: 12,
+								paddingVertical: 14,
+								flexDirection: "row",
+								alignItems: "center",
+								justifyContent: "center",
+								gap: 6,
+							}}
+						>
+							<Download size={17} color={colors.text} strokeWidth={2.3} />
+							<Text style={{ color: colors.text, fontSize: 15, fontWeight: "500" }}>
+								Download EPUB
+							</Text>
+						</Pressable>
+					) : null}
 				</View>
 
 				{/* Sections */}

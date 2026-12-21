@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
 	ActivityIndicator,
 	FlatList,
+	Platform,
 	Pressable,
 	Text,
 	useWindowDimensions,
@@ -9,7 +10,7 @@ import {
 } from "react-native";
 import BookCard from "../components/BookCard";
 import AdminSignIn from "../components/AdminSignIn";
-import OwnerDocuments from "../components/OwnerDocuments";
+import OwnerDocuments, { type DocumentsPanel } from "../components/OwnerDocuments";
 import SearchBar from "../components/SearchBar";
 import SourceSuggestions from "../components/SourceSuggestions";
 import { discoveryColors } from "../constants/discovery";
@@ -32,7 +33,10 @@ export default function CatalogPage() {
 	const [hasMore, setHasMore] = useState(true);
 	const [loading, setLoading] = useState(true);
 	const [error, setError] = useState<string | null>(null);
-	const { token: adminToken, setToken: setAdminToken } = useOwner();
+	const { user, session, adminSession, invalidateSession } = useOwner();
+	const [requestedPanel, setRequestedPanel] = useState<DocumentsPanel | null>(null);
+	const [signInPrompt, setSignInPrompt] = useState(0);
+	const panel = user && session ? requestedPanel : null;
 	const { refresh } = useLocalSearchParams<{ refresh?: string }>();
 	const requestVersion = useRef(0);
 
@@ -65,6 +69,10 @@ export default function CatalogPage() {
 	);
 
 	useEffect(() => {
+		if (panel) {
+			++requestVersion.current;
+			return;
+		}
 		if (browseChinese) {
 			++requestVersion.current;
 			setBooks([]);
@@ -78,14 +86,18 @@ export default function CatalogPage() {
 			loadBooks(1, query, false);
 		}, 300);
 		return () => clearTimeout(timeout);
-	}, [query, loadBooks, browseChinese]);
+	}, [query, loadBooks, browseChinese, panel]);
 
 	const loadMore = () => {
-		if (!loading && hasMore) {
+		if (!panel && !loading && hasMore) {
 			const next = page + 1;
 			setPage(next);
 			loadBooks(next, query, true);
 		}
+	};
+	const openPanel = (next: DocumentsPanel | null) => {
+		setRequestedPanel(next);
+		if (next && !user) setSignInPrompt((current) => current + 1);
 	};
 
 	const contentWidth = Math.min(width - (width < 600 ? 36 : 72), 1040);
@@ -93,7 +105,7 @@ export default function CatalogPage() {
 	return (
 		<View style={{ flex: 1, backgroundColor: palette.background }}>
 			<FlatList
-				data={books}
+				data={panel ? [] : books}
 				keyExtractor={(item) => `${item.author_slug}/${item.title_slug}`}
 				renderItem={({ item }) => <BookCard book={item} />}
 				contentContainerStyle={{ width: contentWidth, alignSelf: "center", paddingBottom: 64 }}
@@ -112,8 +124,28 @@ export default function CatalogPage() {
 							>
 								OpenShelf
 							</Text>
-							<AdminSignIn token={adminToken} onToken={setAdminToken} />
+							<AdminSignIn prompt={signInPrompt} onCancel={() => { if (!user) setRequestedPanel(null); }} />
 						</View>
+						{Platform.OS === "web" && (
+							<View style={{ flexDirection: "row", flexWrap: "wrap", marginTop: 12, gap: 8 }}>
+								{([
+									["Catalog", null],
+									["My books", "library"],
+									["Import document", "import"],
+								] as const).map(([label, value]) => (
+									<Pressable key={label} accessibilityRole="button" accessibilityState={{ selected: panel === value }} onPress={() => openPanel(value)} style={{
+										minHeight: 44, justifyContent: "center", borderRadius: 8, paddingHorizontal: 10,
+										backgroundColor: panel === value ? palette.primary : palette.card,
+										borderColor: palette.border, borderWidth: 1,
+									}}>
+										<Text style={{ color: panel === value ? palette.primaryText : palette.primary, fontSize: 14, fontWeight: "600" }}>{label}</Text>
+									</Pressable>
+								))}
+							</View>
+						)}
+						{panel && user ? (
+							<OwnerDocuments key={user.id} mode={panel} onChangePanel={setRequestedPanel} />
+						) : <>
 						<Text
 							accessibilityRole="header"
 							style={{
@@ -173,14 +205,12 @@ export default function CatalogPage() {
 							))}
 						</View>
 						<SourceSuggestions
+							key={adminSession ? user?.id : "public"}
 							query={query}
 							browseChinese={browseChinese}
-							adminToken={adminToken}
-							onAdminExpired={() => setAdminToken(null)}
+							adminSession={adminSession}
+							onAdminExpired={invalidateSession}
 						/>
-						{adminToken && (
-							<OwnerDocuments token={adminToken} onExpired={() => setAdminToken(null)} />
-						)}
 						{books.length > 0 && (
 							<Text
 								accessibilityRole="header"
@@ -206,12 +236,13 @@ export default function CatalogPage() {
 								</Pressable>
 							</View>
 						)}
+						</>}
 					</View>
 				}
 				onEndReached={loadMore}
 				onEndReachedThreshold={0.5}
 				ListEmptyComponent={
-					!browseChinese && !loading && !error && !query.trim() ? (
+					!panel && !browseChinese && !loading && !error && !query.trim() ? (
 						<View style={{ alignItems: "center", paddingTop: 48 }}>
 							<Text style={{ color: palette.muted, fontSize: 16 }}>
 								No audiobooks published yet. Search for an edition to read now.
@@ -220,7 +251,7 @@ export default function CatalogPage() {
 					) : null
 				}
 				ListFooterComponent={
-					loading ? (
+					!panel && loading ? (
 						<ActivityIndicator style={{ paddingVertical: 20 }} color={palette.primary} />
 					) : null
 				}

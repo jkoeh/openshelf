@@ -1,5 +1,9 @@
 # Web accounts and document imports
 
+The web app forwards production Pages aliases to the fixed canonical origin
+before the first API call. This preserves shared book links and keeps Google
+login, cookie checks and media requests on the same host.
+
 The import form explains that visibility is fixed at submission. It shows
 the upload, storage and generation limits before the user commits.
 

@@ -39,6 +39,37 @@ export interface GenerationJob {
 	error_code: "RIGHTS_NOT_VERIFIED" | "BOOK_TOO_LONG" | "INVALID_DOCUMENT" | "GENERATION_FAILED" | null;
   created_at: string;
   updated_at: string;
+	can_retry?: boolean;
+}
+
+export interface OpenShelfSession {
+  user: { id: string; email: string; admin: boolean } | null;
+  csrf: string;
+  nonce: string;
+  expires_at?: number;
+}
+
+export interface OwnerUpload {
+  id: string;
+  source_id: string;
+  title: string;
+  author: string;
+  language: "en" | "zh";
+  format: "pdf" | "docx" | "txt";
+  created_at: string;
+  author_slug?: string | null;
+  title_slug?: string | null;
+  job_id?: string | null;
+}
+
+export interface UserUpload extends OwnerUpload {
+  visibility: "private" | "public";
+  reading_ready: boolean;
+}
+
+export interface UserUploadsPage {
+  uploads: UserUpload[];
+  next_offset: number | null;
 }
 
 export interface CatalogResponse {

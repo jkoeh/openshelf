@@ -75,7 +75,7 @@ for (const edition of [chinese, english]) {
     // rendered source metadata/text must keep the original script.
     await page.getByRole("textbox", { name: "Search books" }).fill(edition.language === "zh" ? "古书测试" : edition.title);
     await expect(page.getByRole("button", { name: "Read now" })).toBeVisible();
-    const created = page.waitForResponse(response => response.url() === `${apiBase}/generation-jobs` && response.request().method() === "POST");
+    const created = page.waitForResponse(response => new URL(response.url()).pathname === "/api/v1/generation-jobs" && response.request().method() === "POST");
     await page.getByRole("button", { name: "Read now" }).click();
     const job = await (await created).json();
     const text = page.getByText(edition.texts[0], { exact: true });

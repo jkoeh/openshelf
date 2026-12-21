@@ -1,4 +1,4 @@
-import { API_BASE } from "../constants/config";
+import { API_BASE, hasSameOriginApi } from "../constants/config";
 import { readBoundedSource, standardEbooksEpubUrl } from "./standard-ebooks";
 import type {
 	BookBuildsResponse,
@@ -8,6 +8,10 @@ import type {
 	SectionResponse,
 	Manifest,
 	BookManagement,
+	OpenShelfSession,
+	OwnerUpload,
+	UserUpload,
+	UserUploadsPage,
 } from "../types";
 
 class ApiError extends Error {
@@ -100,134 +104,166 @@ export async function fetchSourceEpub(sourceId: string, signal: AbortSignal): Pr
 	return readBoundedSource(response, 32 * 1024 * 1024);
 }
 
-function ownerRequest<T>(path: string, token: string, body?: object): Promise<T> {
-	return fetchJson<T>(`${API_BASE}${path}`, {
-		method: body ? "POST" : "GET",
+export type SessionAccess = Pick<OpenShelfSession, "csrf">;
+
+function accountUrl(path: string): string {
+	if (!hasSameOriginApi()) throw new Error("Account access requires a same-origin API.");
+	return `${API_BASE}${path}`;
+}
+
+async function accountRequest<T>(
+	path: string,
+	{ session, method = "GET", body, signal }: {
+		session?: SessionAccess;
+		method?: "GET" | "POST" | "DELETE";
+		body?: object | FormData;
+		signal?: AbortSignal;
+	} = {},
+): Promise<T> {
+	const multipart = body instanceof FormData;
+	return fetchJson<T>(accountUrl(path), {
+		method,
+		credentials: "same-origin",
+		redirect: "error",
 		headers: {
-			Authorization: `Bearer ${token}`,
-			...(body ? { "Content-Type": "application/json" } : {}),
+			...(session && method !== "GET" ? { "X-CSRF-Token": session.csrf } : {}),
+			...(body && !multipart ? { "Content-Type": "application/json" } : {}),
 		},
-		...(body ? { body: JSON.stringify(body) } : {}),
+		body: multipart ? body : body ? JSON.stringify(body) : undefined,
+		signal,
 		cache: "no-store",
 	});
 }
 
-export interface OwnerUpload {
-	id: string;
-	source_id: string;
-	title: string;
-	author: string;
-	language: "en" | "zh";
-	format: "pdf" | "docx" | "txt";
-	created_at: string;
-	author_slug?: string | null;
-	title_slug?: string | null;
-	job_id?: string | null;
+export function fetchSession(signal?: AbortSignal): Promise<OpenShelfSession> {
+	return accountRequest("/auth/session", { signal });
 }
 
-export function fetchOwnerUploads(token: string): Promise<{ uploads: OwnerUpload[] }> {
-	return ownerRequest("/admin/uploads", token);
+export function signInWithGoogle(credential: string, session: SessionAccess): Promise<OpenShelfSession> {
+	return accountRequest("/auth/google", { session, method: "POST", body: { credential } });
 }
 
-export function uploadOwnerDocument(
-	token: string,
-	metadata: {
-		title: string;
-		author: string;
-		language: "en" | "zh";
-		format: "pdf" | "docx" | "txt";
-	},
+export function signOutAccount(session: SessionAccess): Promise<OpenShelfSession> {
+	return accountRequest("/auth/logout", { session, method: "POST" });
+}
+
+export function fetchOwnerUploads(signal?: AbortSignal): Promise<{ uploads: OwnerUpload[] }> {
+	return accountRequest("/admin/uploads", { signal });
+}
+
+export function fetchUserUploads(offset = 0, limit = 30, signal?: AbortSignal): Promise<UserUploadsPage> {
+	return accountRequest(`/uploads?offset=${offset}&limit=${limit}`, { signal });
+}
+
+export function fetchUpload(id: string, signal?: AbortSignal): Promise<UserUpload> {
+	return accountRequest(`/uploads/${encodeURIComponent(id)}`, { signal });
+}
+
+export async function fetchUploadReading(id: string, signal: AbortSignal): Promise<Uint8Array> {
+	const response = await fetch(accountUrl(`/uploads/${encodeURIComponent(id)}/reading`), {
+		cache: "no-store", credentials: "same-origin", redirect: "error", signal,
+	});
+	if (!response.ok || !response.headers.get("Content-Type")?.startsWith("application/epub+zip")) {
+		await response.body?.cancel();
+		throw new ApiError(response.status, "READING_UNAVAILABLE", "This reading copy is unavailable.");
+	}
+	return readBoundedSource(response, 32 * 1024 * 1024);
+}
+
+export function uploadUserDocument(
+	session: SessionAccess,
+	metadata: Pick<UserUpload, "title" | "author" | "language" | "format" | "visibility">,
 	bytes: Blob,
-): Promise<OwnerUpload> {
-	const query = new URLSearchParams({ ...metadata, publish: "yes" });
-	return fetchJson<OwnerUpload>(`${API_BASE}/admin/uploads?${query}`, {
-		method: "POST",
-		headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/octet-stream" },
-		body: bytes,
-		cache: "no-store",
-	});
+): Promise<UserUpload> {
+	const body = new FormData();
+	for (const [name, value] of Object.entries(metadata)) body.set(name, value);
+	body.set("file", bytes, `document.${metadata.format}`);
+	body.set("rights", "yes");
+	if (metadata.visibility === "public") body.set("publish", "yes");
+	return accountRequest("/uploads", { session, method: "POST", body });
 }
 
-export function createGenerationJob(sourceId: string, token?: string): Promise<GenerationJob> {
+export function createGenerationJob(sourceId: string, session?: SessionAccess): Promise<GenerationJob> {
+	const body = { source_id: sourceId };
+	if (session) return accountRequest("/generation-jobs", { session, method: "POST", body });
 	return fetchJson<GenerationJob>(`${API_BASE}/generation-jobs`, {
 		method: "POST",
-		headers: {
-			"Content-Type": "application/json",
-			...(token ? { Authorization: `Bearer ${token}` } : {}),
-		},
-		body: JSON.stringify({ source_id: sourceId }),
+		credentials: "omit",
+		headers: { "Content-Type": "application/json" },
+		body: JSON.stringify(body),
 		cache: "no-store",
 	});
 }
 
-export function fetchGenerationJob(id: string, token?: string): Promise<GenerationJob> {
+export function fetchGenerationJob(id: string, signal?: AbortSignal): Promise<GenerationJob> {
 	return fetchJson<GenerationJob>(`${API_BASE}/generation-jobs/${encodeURIComponent(id)}`, {
-		...(token ? { headers: { Authorization: `Bearer ${token}` } } : {}),
+		signal,
 		cache: "no-store",
 	});
 }
 
-export function retryGenerationJob(id: string, token: string): Promise<GenerationJob> {
-	return ownerRequest(`/generation-jobs/${encodeURIComponent(id)}/retry`, token, {});
+export function retryGenerationJob(id: string, session: SessionAccess): Promise<GenerationJob> {
+	return accountRequest(`/generation-jobs/${encodeURIComponent(id)}/retry`, { session, method: "POST", body: {} });
 }
 
-export function cancelGenerationJob(id: string, token: string): Promise<GenerationJob> {
-	return ownerRequest(`/generation-jobs/${encodeURIComponent(id)}/cancel`, token, {});
+export function cancelGenerationJob(id: string, session: SessionAccess): Promise<GenerationJob> {
+	return accountRequest(`/generation-jobs/${encodeURIComponent(id)}/cancel`, { session, method: "POST", body: {} });
 }
 
-export function regenerateGenerationJob(sourceId: string, token: string): Promise<GenerationJob> {
-	return ownerRequest("/generation-jobs", token, { source_id: sourceId, regenerate: true });
+export function regenerateGenerationJob(sourceId: string, session: SessionAccess): Promise<GenerationJob> {
+	return accountRequest("/generation-jobs", { session, method: "POST", body: { source_id: sourceId, regenerate: true } });
 }
 
 export function requestExpressiveGenerationJob(
 	sourceId: string,
-	token: string,
+	session: SessionAccess,
 	regenerate: boolean,
 ): Promise<GenerationJob> {
-	return ownerRequest("/generation-jobs", token, {
-		source_id: sourceId,
-		mode: "expressive",
-		regenerate,
+	return accountRequest("/generation-jobs", {
+		session,
+		method: "POST",
+		body: { source_id: sourceId, mode: "expressive", regenerate },
 	});
 }
 
-export function verifyAdminIdentity(token: string): Promise<{ email: string }> {
-	return ownerRequest("/admin/me", token);
+function bookPath(author: string, title: string): string {
+	return `/books/${encodeURIComponent(author)}/${encodeURIComponent(title)}`;
 }
 
-export function fetchBook(author: string, title: string, fresh = false): Promise<Manifest> {
+export function fetchBook(author: string, title: string, fresh = false, signal?: AbortSignal, credentials?: RequestCredentials): Promise<Manifest> {
 	return fetchJson<Manifest>(
-		`${API_BASE}/books/${author}/${title}`,
-		fresh ? { cache: "no-store" } : undefined,
+		`${API_BASE}${bookPath(author, title)}`,
+		fresh || author === "user-book" || signal || credentials
+			? { ...(fresh || author === "user-book" ? { cache: "no-store" } : {}), ...(author === "user-book" ? { redirect: "error" } : {}), ...(signal ? { signal } : {}), ...(credentials ? { credentials } : {}) }
+			: undefined,
 	);
 }
 
 export function fetchBookManagement(
 	author: string,
 	title: string,
-	token: string,
+	signal?: AbortSignal,
 ): Promise<BookManagement> {
-	return ownerRequest(
-		`/books/${encodeURIComponent(author)}/${encodeURIComponent(title)}/management`,
-		token,
+	return accountRequest(
+		`${bookPath(author, title)}/management`,
+		{ signal },
 	);
 }
 
 export function deleteBook(
 	author: string,
 	title: string,
-	token: string,
+	session: SessionAccess,
 ): Promise<{ deleted: true }> {
-	return fetchJson(`${API_BASE}/books/${encodeURIComponent(author)}/${encodeURIComponent(title)}`, {
-		method: "DELETE",
-		headers: { Authorization: `Bearer ${token}` },
-		cache: "no-store",
-	});
+	return accountRequest(bookPath(author, title), { session, method: "DELETE" });
 }
 
-export function fetchBookBuilds(author: string, title: string): Promise<BookBuildsResponse> {
-	return fetchJson<BookBuildsResponse>(`${API_BASE}/books/${author}/${title}/builds`, {
+export function fetchBookBuilds(author: string, title: string, signal?: AbortSignal, credentials?: RequestCredentials): Promise<BookBuildsResponse> {
+	return fetchJson<BookBuildsResponse>(`${API_BASE}${bookPath(author, title)}/builds`, {
 		cache: "no-store",
+		...(author === "user-book" ? { redirect: "error" } : {}),
+		...(signal ? { signal } : {}),
+		...(credentials ? { credentials } : {}),
 	});
 }
 
@@ -237,10 +273,15 @@ export function fetchSection(
 	sequence: number,
 	rendition: string,
 	build: string,
+	signal?: AbortSignal,
+	credentials?: RequestCredentials,
 ): Promise<SectionResponse> {
 	const search = new URLSearchParams({ rendition, build });
 	return fetchJson<SectionResponse>(
-		`${API_BASE}/books/${author}/${title}/sections/${sequence}?${search}`,
+		`${API_BASE}${bookPath(author, title)}/sections/${sequence}?${search}`,
+		author === "user-book" || signal || credentials
+			? { ...(author === "user-book" ? { cache: "no-store", redirect: "error" } : {}), ...(signal ? { signal } : {}), ...(credentials ? { credentials } : {}) }
+			: undefined,
 	);
 }
 
@@ -252,15 +293,15 @@ export function audioUrl(
 	build: string,
 ): string {
 	const search = new URLSearchParams({ rendition, build });
-	return `${API_BASE}/books/${author}/${title}/sections/${sequence}/audio?${search}`;
+	return `${API_BASE}${bookPath(author, title)}/sections/${sequence}/audio?${search}`;
 }
 
 export function coverUrl(author: string, title: string): string {
-	return `${API_BASE}/books/${author}/${title}/cover`;
+	return `${API_BASE}${bookPath(author, title)}/cover`;
 }
 
 export function epubUrl(author: string, title: string): string {
-	return `${API_BASE}/books/${author}/${title}/epub`;
+	return `${API_BASE}${bookPath(author, title)}/epub`;
 }
 
 export { ApiError };

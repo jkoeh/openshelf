@@ -51,7 +51,7 @@ npm run typecheck
 npm run check
 
 # Static web export for Cloudflare Pages
-EXPO_PUBLIC_API_BASE=https://openshelf-api.johnkoeh.workers.dev/api/v1 npm run build:web
+npm run build:web
 ```
 
 ## Conventions
@@ -61,8 +61,11 @@ EXPO_PUBLIC_API_BASE=https://openshelf-api.johnkoeh.workers.dev/api/v1 npm run b
 - `tests/browser/standard-ebooks.pw.ts` checks Standard Ebooks source labels,
   encoded edition-path navigation, immediate EPUB reading and exact job identity.
 - Business logic lives in `lib/` (pure TS, no React imports)
-- `hooks/useOwner.tsx` shares verified owner identity in React memory across routes;
-  sign-out and rejected/expired credentials clear it for all screens.
+- `hooks/useOwner.tsx` shares the web session account and CSRF token across routes.
+  New account sessions use the same-origin, HTTP-only Worker cookie. Sign-out,
+  account changes, and expired sessions clear account-specific state. See
+  `plans/user-library-client.md` for the My books and import flow.
+  `plans/user-book-reader.md` specifies upload routing and account-scoped playback.
 - `components/BookOwnerActions.tsx` provides published-book owner controls. It
   loads the exact indexed source through the authenticated book management API,
   offers standard regeneration and confirmed paid expressive regeneration, polls
@@ -74,11 +77,14 @@ EXPO_PUBLIC_API_BASE=https://openshelf-api.johnkoeh.workers.dev/api/v1 npm run b
   Deleting immediately after canceling running generation can return a brief
   wait message while the PC stops that work at its next heartbeat.
 - Hooks in `hooks/` bridge lib logic to React components
-- API base URL via `EXPO_PUBLIC_API_BASE` env var (defaults to localhost:8787)
-- Pages builds require an explicit API base: production uses the production
-  Worker, previews use the staging Worker. `build:web` rejects a missing API base
-  when `CF_PAGES` is set; the localhost default remains for local development.
-- Google owner sign-in uses the public `EXPO_PUBLIC_GOOGLE_CLIENT_ID` from Pages
+- Web uses the same-origin `/api/v1` route in production and local development.
+  Native defaults to localhost:8787. Builds may set `EXPO_PUBLIC_API_BASE`.
+  Web account features require a same-origin API even when a base is configured.
+  The production Pages alias opens the same path, search and fragment on
+  openshelf.johannkoeh.io before mounting the session provider. Production
+  deployment aliases with a relative API base do the same. Preview builds
+  with an explicit staging API continue to use their own origin.
+- Google sign-in uses the public `EXPO_PUBLIC_GOOGLE_CLIENT_ID` from Pages
   production/preview build variables or ignored `client/.env` in local development.
   It must match the Worker's `GOOGLE_CLIENT_ID`; README.md records the configured ID.
 - Web deploys to Cloudflare Pages from `client/dist`. Keep `public/_redirects`
@@ -151,18 +157,16 @@ EXPO_PUBLIC_API_BASE=https://openshelf-api.johnkoeh.workers.dev/api/v1 npm run b
   `qwen3-serena` for Mandarin standard jobs, preserving expressive English routing.
   a missing match is never presented as proof Gutenberg lacks the book. The
   current owner token remains local for cancellation via the PC script. On web,
-  the owner signs in with Google for cancel, retry, and regeneration controls.
-  The Google ID token lives only in React memory and is sent to the Worker;
-  Owner controls opens a centered modal above the discovery page, with a dimmed
+  a verified administrator session enables cancel, retry, and regeneration for
+  public source jobs. The Google credential is sent to the Worker once and
+  discarded. Sign in opens a centered modal above the discovery page, with a dimmed
   backdrop, a visible close button, Escape/backdrop dismissal, trapped keyboard
   focus, and focus restored to the trigger on close. The modal fits narrow and
-  short screens and scrolls when needed. It asks the signed-out owner to sign in
-  with Google, shows loading and verification progress, and offers retry if the
-  Google script fails or times out. Unauthorized accounts, server configuration,
-  rate limits, and connection failures have distinct messages. The modal closes
-  after successful verification; reopening it shows the owner account, guidance
-  to manage jobs from search results, and sign-out;
-  the client never persists it or bundles the local owner key. If the OAuth
+  short screens and scrolls when needed. It asks the visitor to sign in with
+  Google, shows loading and verification progress, and offers retry if the
+  Google script fails or times out. The modal closes after successful verification.
+  Reopening Account shows the signed-in account and sign-out, plus management
+  guidance for administrators. If the OAuth
   client ID is unconfigured, the modal clearly says sign-in is unavailable and
   offers Close; deployment setup details belong in README.md. Paid
   owner may request expressive narration as a separate, fixed Chatterbox

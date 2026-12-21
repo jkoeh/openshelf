@@ -4,6 +4,7 @@ import { ActivityIndicator, Pressable, Text, useWindowDimensions, View } from "r
 import { discoveryColors } from "../constants/discovery";
 import { useTheme } from "../hooks/useTheme";
 import {
+	type SessionAccess,
 	ApiError,
 	cancelGenerationJob,
 	fetchGenerationJob,
@@ -26,12 +27,12 @@ function failureText(code: GenerationJob["error_code"] | undefined) {
 export default function SourceSuggestions({
 	query,
 	browseChinese = false,
-	adminToken,
+	adminSession,
 	onAdminExpired,
 }: {
 	query: string;
 	browseChinese?: boolean;
-	adminToken: string | null;
+	adminSession: SessionAccess | null;
 	onAdminExpired: () => void;
 }) {
 	const router = useRouter();
@@ -128,18 +129,18 @@ export default function SourceSuggestions({
 	}, [activeIds]);
 
 	const adminAct = async (book: SourceBook, action: "cancel" | "retry" | "regenerate") => {
-		if (!adminToken) return;
+		if (!adminSession) return;
 		const id = latestJob(book, jobs[book.source_id])?.id ?? book.job_id;
 		setBusySource(book.source_id);
 		setError("");
 		try {
 			const next =
 				action === "regenerate"
-					? await regenerateGenerationJob(book.source_id, adminToken)
+					? await regenerateGenerationJob(book.source_id, adminSession)
 					: action === "cancel" && id
-						? await cancelGenerationJob(id, adminToken)
+						? await cancelGenerationJob(id, adminSession)
 						: id
-							? await retryGenerationJob(id, adminToken)
+							? await retryGenerationJob(id, adminSession)
 							: null;
 			if (next) setJobs((previous) => ({ ...previous, [book.source_id]: next }));
 		} catch (reason) {
@@ -151,13 +152,13 @@ export default function SourceSuggestions({
 	};
 
 	const expressiveAct = async (book: SourceBook) => {
-		if (!adminToken) return;
+		if (!adminSession) return;
 		setBusySource(book.source_id);
 		setError("");
 		try {
 			const current = latestJob(book, jobs[book.source_id]);
 			const published = book.state === "available" || current?.state === "completed";
-			const next = await requestExpressiveGenerationJob(book.source_id, adminToken, published);
+			const next = await requestExpressiveGenerationJob(book.source_id, adminSession, published);
 			setJobs((previous) => ({ ...previous, [book.source_id]: next }));
 			setPendingExpressiveSource(null);
 		} catch (reason) {
@@ -350,7 +351,7 @@ export default function SourceSuggestions({
 									Read now
 								</Text>
 							</Pressable>
-							{adminToken &&
+							{adminSession &&
 								book.indexed !== false &&
 								((active && (job?.id ?? book.job_id)) ||
 									(failed && (job?.id ?? book.job_id)) ||
@@ -381,7 +382,7 @@ export default function SourceSuggestions({
 										</Text>
 									</Pressable>
 								)}
-							{adminToken &&
+							{adminSession &&
 								book.language !== "zh" &&
 								book.indexed !== false &&
 								!active &&
