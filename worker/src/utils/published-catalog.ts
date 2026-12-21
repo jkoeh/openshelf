@@ -97,7 +97,12 @@ async function readPublication(env: Env, author: string, title: string) {
 }
 
 /** Derive public catalog metadata only from the current actual R2 publication. */
-export async function syncPublishedBook(env: Env, author: string, title: string): Promise<boolean> {
+export async function preparePublishedBook(
+	env: Env,
+	author: string,
+	title: string,
+	lease?: { id: string; token: string },
+) {
 	if (!env.JOB_DB) throw new Error("Catalog database is not configured");
 	const account = isUserBook(author, title);
 	const allowed = account
@@ -105,13 +110,13 @@ export async function syncPublishedBook(env: Env, author: string, title: string)
 				.bind(title)
 				.first<{ build_id: string }>()
 		: null;
-	if (account && !allowed) return false;
+	if (account && !allowed) return null;
 	if (
 		await env.JOB_DB.prepare("SELECT 1 FROM book_deletions WHERE author_slug=? AND title_slug=?")
 			.bind(author, title)
 			.first()
 	)
-		return false;
+		return null;
 	let publication: Awaited<ReturnType<typeof readPublication>>;
 	try {
 		publication = await readPublication(env, author, title);
@@ -121,38 +126,47 @@ export async function syncPublishedBook(env: Env, author: string, title: string)
 			error.watched.length === 1 &&
 			error.watched[0].etag === null
 		)
-			return false;
+			return null;
 		throw error;
 	}
 	const { book, rendition, build, manifest, hasCover } = publication;
-	if (allowed && (book.source !== "local" || allowed.build_id !== build)) return false;
-	const result = await env.JOB_DB.prepare(`INSERT INTO published_books
+	if (allowed && (book.source !== "local" || allowed.build_id !== build)) return null;
+	const timestamp = new Date().toISOString();
+	const liveLease = lease
+		? "AND EXISTS(SELECT 1 FROM generation_jobs WHERE id=? AND lease_token=? AND state='running' AND lease_until>?)"
+		: "";
+	const statement = env.JOB_DB.prepare(`INSERT INTO published_books
 		(author_slug,title_slug,author,title,source,rendition,current_build,total_duration_seconds,section_count,has_cover,title_search,author_search,updated_at,revision)
-		SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,? WHERE NOT EXISTS(SELECT 1 FROM book_deletions WHERE author_slug=? AND title_slug=?)
+		SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,? WHERE NOT EXISTS(SELECT 1 FROM book_deletions WHERE author_slug=? AND title_slug=?) ${liveLease}
 		ON CONFLICT(author_slug,title_slug) DO UPDATE SET author=excluded.author,title=excluded.title,source=excluded.source,
 		rendition=excluded.rendition,current_build=excluded.current_build,total_duration_seconds=excluded.total_duration_seconds,
 		section_count=excluded.section_count,has_cover=excluded.has_cover,title_search=excluded.title_search,
-		author_search=excluded.author_search,updated_at=excluded.updated_at,revision=excluded.revision`)
-		.bind(
-			author,
-			title,
-			book.author,
-			book.title,
-			book.source,
-			rendition,
-			build,
-			manifest.total_duration_seconds,
-			manifest.sections.length,
-			hasCover ? 1 : 0,
-			canonicalSearch(book.title),
-			canonicalSearch(book.author),
-			new Date().toISOString(),
-			crypto.randomUUID(),
-			author,
-			title,
-		)
-		.run();
-	return !!result.meta.changes;
+		author_search=excluded.author_search,updated_at=excluded.updated_at,revision=excluded.revision`).bind(
+		author,
+		title,
+		book.author,
+		book.title,
+		book.source,
+		rendition,
+		build,
+		manifest.total_duration_seconds,
+		manifest.sections.length,
+		hasCover ? 1 : 0,
+		canonicalSearch(book.title),
+		canonicalSearch(book.author),
+		timestamp,
+		crypto.randomUUID(),
+		author,
+		title,
+		...(lease ? [lease.id, lease.token, timestamp] : []),
+	);
+	return { statement, timestamp };
+}
+
+export async function syncPublishedBook(env: Env, author: string, title: string): Promise<boolean> {
+	const publication = await preparePublishedBook(env, author, title);
+	const result = await publication?.statement.run();
+	return !!result?.meta.changes;
 }
 
 export interface PublicationCursor {

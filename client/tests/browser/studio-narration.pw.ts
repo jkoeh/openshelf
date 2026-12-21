@@ -1,12 +1,13 @@
 import { join } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
 
+const origin = "http://127.0.0.1:31941";
+
 async function openStudio(page: Page, jobs: () => object) {
 	const assets = join(
 		__dirname,
 		"../../../pipeline/src/openshelf/pipeline/monitor",
 	);
-	const origin = "http://127.0.0.1:31941";
 	for (const name of ["index.html", "dashboard.js", "dashboard.css"]) {
 		await page.route(`${origin}/${name}`, (route) =>
 			route.fulfill({ path: join(assets, name) }),
@@ -14,7 +15,7 @@ async function openStudio(page: Page, jobs: () => object) {
 	}
 	await page.route(`${origin}/api/status`, (route) =>
 		route.fulfill({
-			json: { ...jobs(), consumer: { running: true, pid: 123 }, log: "" },
+			json: { consumer: { running: true, pid: 123 }, log: "", ...jobs() },
 		}),
 	);
 	await page.goto(`${origin}/index.html`);
@@ -57,6 +58,104 @@ test("Studio labels active and recent narrators without guessing an English voic
 	await expect(page.locator("#recent .history-title small")).toHaveText(
 		cases.map((c) => `Author · ${c.label}`),
 	);
+});
+
+test("Studio pauses an active local job, resumes generation and offers explicit quit", async ({
+	page,
+}) => {
+	const book = {
+		id: "one",
+		title: "Fixture book",
+		author: "Author",
+		source_id: "gutenberg:42",
+		mode: "standard",
+		attempts: 1,
+		age: "20m",
+		heartbeat_age: "8s",
+	};
+	let paused = false;
+	const actions: string[] = [];
+	for (const action of ["pause", "resume"]) {
+		await page.route(`${origin}/api/consumer/${action}`, (route) => {
+			actions.push(action);
+			paused = action === "pause";
+			return route.fulfill({ json: { ok: true } });
+		});
+	}
+	await page.route(`${origin}/api/close`, (route) => {
+		actions.push("quit");
+		return route.fulfill({ json: { ok: true } });
+	});
+	await openStudio(page, () => ({
+		desktop: true,
+		consumer: paused
+			? { running: false, pid: null, state: "paused" }
+			: { running: true, pid: 123, state: "running" },
+		active: [
+			{
+				...book,
+				...(paused
+					? { state: "queued", stage: "resuming", status: "Waiting to resume" }
+					: { state: "running", stage: "synthesis", status: "Working" }),
+			},
+		],
+		recent: [],
+	}));
+	await page.getByRole("button", { name: "Pause generation" }).click();
+	await expect(page.locator("#consumer-state")).toHaveText("Paused");
+	await expect(page.locator("#active .badge")).toHaveText("WAITING TO RESUME");
+	await expect(page.locator("#active .book-meta")).toContainText("Attempt 1");
+	await page.getByRole("button", { name: "Resume generation" }).click();
+	await expect(page.locator("#consumer-state")).toHaveText("Running");
+	await page.getByRole("button", { name: "Quit Studio" }).click();
+	const confirmation = page.getByRole("dialog");
+	await expect(confirmation).toContainText(
+		"pause local generation before quitting",
+	);
+	expect(actions).toEqual(["pause", "resume"]);
+	await confirmation.getByRole("button", { name: "Quit Studio" }).click();
+	await expect(
+		page.getByText("Pausing local generation and quitting Studio…"),
+	).toBeVisible();
+	expect(actions).toEqual(["pause", "resume", "quit"]);
+});
+
+test("Studio describes lease recovery and exposes resume when the queue is unavailable", async ({
+	page,
+}) => {
+	let queueError: string | undefined;
+	await openStudio(page, () => ({
+		desktop: true,
+		queue_error: queueError,
+		consumer: { running: false, pid: null, state: "paused" },
+		active: [
+			{
+				id: "one",
+				title: "Fixture book",
+				author: "Author",
+				source_id: "gutenberg:42",
+				mode: "standard",
+				state: "running",
+				status: "Stuck · lease expired",
+				attempts: 2,
+				age: "20m",
+				heartbeat_age: "8m",
+			},
+		],
+		recent: [],
+	}));
+	await expect(page.locator("#active .stage-note")).toContainText(
+		"A compatible consumer can reclaim this job and continue from saved work.",
+	);
+	queueError = "Could not reach the production queue API.";
+	await page.getByRole("button", { name: "Refresh" }).click();
+	await expect(page.getByRole("alert")).toHaveText(queueError);
+	await expect(
+		page.getByRole("button", { name: "Resume generation" }),
+	).toBeEnabled();
+	await expect(
+		page.getByRole("button", { name: "Cancel", exact: true }),
+	).toHaveCount(0);
 });
 
 test("Studio follows the selected generation across saves, stale data and history", async ({

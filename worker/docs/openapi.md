@@ -80,9 +80,15 @@ owner. Existing owner clients may still use a Google-signed ID token validated
 against the configured OAuth client ID and exact verified owner email. See
 [browser sessions](sessions.md) for session issuance and access controls. No job
 route is cached.
-The PC may finish only while its lease token matches. Legacy completion
-validates the published R2 build and current D1 publication row before returning
-success. Account uploads follow [the creator and publication policy](user-jobs.md).
+The PC may finish only while its lease token matches a live lease. Legacy
+completion validates the published R2 build, then commits the D1 catalog row,
+job and source pointer in the same transaction while the lease is live.
+Account uploads follow [the creator and publication policy](user-jobs.md).
+`POST /api/v1/internal/generation-jobs/{id}/release` uses the heartbeat
+request body and requires the PC credential and a live lease. It returns
+`200` with `{ "ok": true }` on release and `409 LEASE_LOST` when the job
+no longer holds that live lease. See [PC lease release and
+recovery](user-jobs.md#pc-lease-release-and-recovery).
 Public source and publication searches query D1 with no-store responses. The
 PC-authenticated catalog sync/reconciliation routes derive metadata from R2
 manifests; the public catalog never scans R2 or reads catalog.json. The database can be

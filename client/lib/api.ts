@@ -1,4 +1,5 @@
 import { API_BASE, hasSameOriginApi } from "../constants/config";
+import type { ArticleCapture } from "./article-capture";
 import { readBoundedSource, standardEbooksEpubUrl } from "./standard-ebooks";
 import type {
 	BookBuildsResponse,
@@ -113,11 +114,12 @@ function accountUrl(path: string): string {
 
 async function accountRequest<T>(
 	path: string,
-	{ session, method = "GET", body, signal }: {
+	{ session, method = "GET", body, signal, headers }: {
 		session?: SessionAccess;
 		method?: "GET" | "POST" | "DELETE";
 		body?: object | FormData;
 		signal?: AbortSignal;
+		headers?: Record<string, string>;
 	} = {},
 ): Promise<T> {
 	const multipart = body instanceof FormData;
@@ -128,6 +130,7 @@ async function accountRequest<T>(
 		headers: {
 			...(session && method !== "GET" ? { "X-CSRF-Token": session.csrf } : {}),
 			...(body && !multipart ? { "Content-Type": "application/json" } : {}),
+			...headers,
 		},
 		body: multipart ? body : body ? JSON.stringify(body) : undefined,
 		signal,
@@ -172,7 +175,8 @@ export async function fetchUploadReading(id: string, signal: AbortSignal): Promi
 
 export function uploadUserDocument(
 	session: SessionAccess,
-	metadata: Pick<UserUpload, "title" | "author" | "language" | "format" | "visibility">,
+	metadata: Pick<UserUpload, "title" | "author" | "language" | "visibility"> &
+		Pick<OwnerUpload, "format">,
 	bytes: Blob,
 ): Promise<UserUpload> {
 	const body = new FormData();
@@ -181,6 +185,20 @@ export function uploadUserDocument(
 	body.set("rights", "yes");
 	if (metadata.visibility === "public") body.set("publish", "yes");
 	return accountRequest("/uploads", { session, method: "POST", body });
+}
+
+export function uploadUserArticle(
+	session: SessionAccess,
+	body: ArticleCapture,
+	signal?: AbortSignal,
+): Promise<UserUpload> {
+	return accountRequest("/uploads/articles", {
+		session,
+		method: "POST",
+		body,
+		signal,
+		headers: { "X-Article-Consent": "yes" },
+	});
 }
 
 export function createGenerationJob(sourceId: string, session?: SessionAccess): Promise<GenerationJob> {

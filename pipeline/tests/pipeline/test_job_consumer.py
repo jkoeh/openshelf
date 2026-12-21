@@ -1,5 +1,6 @@
 """Offline security and process-boundary tests for the PC job consumer."""
 
+import hashlib
 import io
 import json
 import sys
@@ -9,7 +10,7 @@ import urllib.error
 import zipfile
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from openshelf.pipeline import job_consumer as consumer
 
@@ -123,6 +124,91 @@ class ConsumerTests(unittest.TestCase):
         epub_patcher = patch.object(consumer, "check_epub_rights")
         self.epub_rights = epub_patcher.start()
         self.addCleanup(epub_patcher.stop)
+
+    def test_article_conversion_and_reclaim_revalidate_private_original(self):
+        uid = "11111111-1111-4111-8111-111111111111"
+        data = json.dumps({
+            "title": "Workshop", "author": "Tester", "language": "en",
+            "source_url": "https://example.invalid/workshop", "captured_at": "2026-10-04T12:00:00Z",
+            "blocks": [{"id": "table", "type": "table", "columns": ["Task", "Time"],
+                        "rows": [["Drying", "8 minutes"]]}],
+        }).encode()
+        proof = {"upload_id": uid, "format": "article", "article_version": 1, "user_upload": True,
+                 "visibility": "private", "rights_acknowledged": True, "public_publication_acknowledged": False,
+                 "sha256": hashlib.sha256(data).hexdigest()}
+        job = {"id": "job", "source_id": f"ownerupload:{uid}", "build_id": "0123456789abcdef",
+               "title": "Workshop", "author": "Tester", "language": "en", "provenance": proof}
+        api = MagicMock(base=FakeAPI.base, token=FakeAPI.token)
+        api.download_owner_document.return_value = data
+        popen = consumer.subprocess.Popen
+        conversions = []
+
+        def launch(command, **kwargs):
+            if command[2] == "openshelf.pipeline.owner_documents":
+                self.assertNotIn("OPENAI_API_KEY", kwargs["env"])
+                conversions.append(command)
+                return popen(command, **kwargs)
+            self.assertEqual(command[command.index("--user-upload-id") + 1], uid)
+            self.assertEqual(command[command.index("--performance-direction") + 1], "off")
+            return SimpleNamespace(returncode=0, poll=lambda: 0)
+
+        with tempfile.TemporaryDirectory() as folder, patch.object(consumer.subprocess, "Popen", side_effect=launch):
+            root = Path(folder)
+            epub = root / "download" / ".user-books" / uid / "book.epub"
+
+            def run():
+                consumer.process_job(api, job, download_root=root / "download", audio_root=root / "audio",
+                                     english_python="english-python", device="cpu")
+
+            for lease in ("first", "reclaimed"):
+                api.reset_mock()
+                job["lease_token"] = lease
+                run()
+                api.download_owner_document.assert_called_once_with(uid, lease_token=lease)
+                api.upload_document_reading.assert_called_once_with(uid, epub, lease_token=lease)
+                self.assertTrue(api.post.call_args.args[1]["success"])
+                self.assertFalse(epub.with_suffix(".original").exists())
+            self.assertEqual(len(conversions), 1)
+            self.rights.assert_not_called()
+            api.reset_mock()
+            api.download_owner_document.return_value = b"changed"
+            with self.assertRaisesRegex(ValueError, "hash mismatch"):
+                run()
+            api.upload_document_reading.assert_not_called()
+            for change in ({"visibility": "public", "public_publication_acknowledged": True},
+                           {"article_version": True}, {"article_version": 2}):
+                api.reset_mock()
+                job["provenance"] = {**proof, **change}
+                with self.assertRaisesRegex(ValueError, "invalid private article job"):
+                    run()
+                api.download_owner_document.assert_not_called()
+
+    def test_pause_while_converting_releases_after_removing_temporary_files(self):
+        uid = "11111111-1111-4111-8111-111111111111"
+        job = {"id": "job", "lease_token": "lease", "source_id": f"ownerupload:{uid}",
+               "build_id": "0123456789abcdef", "title": "Workshop", "author": "Tester",
+               "provenance": {"format": "txt", "upload_id": uid, "visibility": "private",
+                              "rights_acknowledged": True, "user_upload": True,
+                              "public_publication_acknowledged": False, "sha256": hashlib.sha256(b"Text").hexdigest()}}
+        api = MagicMock()
+        api.download_owner_document.return_value = b"Text"
+        with tempfile.TemporaryDirectory() as folder, patch.object(consumer.subprocess, "Popen") as launch, \
+                patch.object(consumer, "terminate_child_tree") as terminate:
+            root = Path(folder)
+            audio = root / "audio"
+            audio.mkdir()
+
+            def request_pause(payload, timeout):
+                (audio / f"consumer-stop-{consumer.os.getpid()}.request").touch()
+                raise consumer.subprocess.TimeoutExpired("extract", timeout)
+
+            launch.return_value.communicate.side_effect = request_pause
+            with self.assertRaises(consumer.PauseRequested):
+                consumer.process_job(api, job, download_root=root / "download", audio_root=audio, device="cpu")
+            terminate.assert_called_once_with(launch.return_value)
+            self.assertFalse(list(root.rglob("*.original")))
+            self.assertTrue(api.post.call_args.args[0].endswith("/release"))
+            api.upload_document_reading.assert_not_called()
 
     def test_only_exact_gutenberg_https_url_is_accepted(self):
         good = "https://www.gutenberg.org/ebooks/11.epub3.images"
@@ -289,8 +375,63 @@ class ConsumerTests(unittest.TestCase):
                     patch.object(consumer, "mandarin_runtime", return_value=None):
                 self.assertEqual(consumer.main(["--api-base", "https://example.com/api/v1", "--once"]), 0)
                 request = connect.return_value.posts[0]
-                self.assertEqual(request, ("/internal/generation-jobs/claim", {"expressive": expected, "mandarin": False, "documents": True, "user_documents": True, "english": True}))
+                self.assertEqual(request, ("/internal/generation-jobs/claim", {"expressive": expected, "mandarin": False, "documents": True, "user_documents": True, "articles": True, "english": True}))
                 self.assertNotIn(key or "unconfigured", str(request))
+
+    def test_pause_stops_synthesis_before_release_and_never_finishes_job(self):
+        job = {"id": "one", "source_id": "gutenberg:11", "title": "Alice", "author": "Lewis Carroll",
+               "epub_url": "https://www.gutenberg.org/ebooks/11.epub", "build_id": "1234567890abcdef",
+               "lease_token": "active", "attempts": 3}
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            epub = root / "download" / "gutenberg" / "lewis-carroll" / "alice-g11.epub"
+            epub.parent.mkdir(parents=True)
+            with zipfile.ZipFile(epub, "w") as archive:
+                archive.writestr("META-INF/container.xml", "<container/>")
+            (root / "audio").mkdir()
+            marker = root / "audio" / f"consumer-stop-{consumer.os.getpid()}.request"
+            for rejected in [False, True]:
+                child = FakeChild()
+                child.poll = lambda: None if not child.terminated else -15
+                class PausingAPI(FakeAPI):
+                    def post(self, path, payload=None):
+                        super().post(path, payload)
+                        if path.endswith("/release"):
+                            if not child.terminated:
+                                raise AssertionError("lease returned before synthesis stopped")
+                            if rejected:
+                                raise OSError("connection lost")
+                api = PausingAPI()
+                with patch.object(consumer.subprocess, "Popen", return_value=child), \
+                        patch.object(consumer, "check_spoken_text", return_value=100), \
+                        patch.object(consumer.time, "sleep", side_effect=lambda _: marker.touch()), \
+                        self.assertRaises(consumer.PauseRequested) as error:
+                    consumer.process_job(api, job, download_root=root / "download",
+                                         audio_root=root / "audio", device="cpu")
+                self.assertEqual(bool(error.exception.__cause__), rejected)
+                self.assertFalse(marker.exists())
+                self.assertTrue(child.terminated)
+                self.assertEqual(api.posts[-1], ("/internal/generation-jobs/one/release", {"lease_token": "active"}))
+                self.assertFalse(any(path.endswith("/finish") for path, _ in api.posts))
+
+    def test_pause_before_claim_and_during_idle_wait(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(consumer, "PROJECT_ROOT", Path(folder)):
+            audio = Path(folder) / "audio"
+            audio.mkdir()
+            (audio / "consumer-stop-999999999.request").touch()
+            consumer.pause_point(audio)
+            marker = audio / f"consumer-stop-{consumer.os.getpid()}.request"
+            marker.touch()
+            consumer.os.utime(marker, (1, 1))
+            consumer.pause_point(audio)
+            marker.touch()
+            api = FakeAPI()
+            with self.assertRaises(consumer.PauseRequested):
+                consumer.consume(api, SimpleNamespace(once=False), None, None, True, True)
+            self.assertEqual(api.posts, [])
+            with patch.object(consumer.time, "sleep", side_effect=lambda _: marker.touch()), \
+                    self.assertRaises(consumer.PauseRequested):
+                consumer.wait_for_work(45)
 
     def test_rejected_heartbeat_stops_pipeline_immediately(self):
         job = {"id": "job-1", "source_id": "gutenberg:11", "title": "Alice", "author": "Lewis Carroll",

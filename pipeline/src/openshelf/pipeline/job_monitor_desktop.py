@@ -6,6 +6,7 @@ import hashlib
 import os
 import tempfile
 import threading
+from contextlib import suppress
 from ctypes import wintypes
 from urllib.parse import urlsplit
 
@@ -16,6 +17,7 @@ from openshelf.pipeline import job_monitor as monitor
 from openshelf.pipeline.job_monitor_web import DashboardServer
 
 TITLE = "OpenShelf Studio"
+PAUSE_TIMEOUT = 12
 
 
 class BasicLimits(ctypes.Structure):
@@ -75,20 +77,22 @@ class ConsumerJob:
     def attach(self, process):
         # Assign the root first so all future children inherit ownership. Then
         # attach its existing descendants, including a pre-existing synthesis.
-        self._attach_pid(process.pid)
+        self._attach_process(process)
         for child in process.children(recursive=True):
             try:
-                self._attach_pid(child.pid)
+                self._attach_process(child)
             except psutil.NoSuchProcess:
                 pass
 
-    def _attach_pid(self, pid):
-        handle = self.kernel.OpenProcess(0x0100 | 0x0001 | 0x1000, False, pid)
+    def _attach_process(self, process):
+        handle = self.kernel.OpenProcess(0x0100 | 0x0001 | 0x1000, False, process.pid)
         if not handle:
-            if not psutil.pid_exists(pid):
-                raise psutil.NoSuchProcess(pid)
+            if not process.is_running():
+                raise psutil.NoSuchProcess(process.pid)
             raise monitor.MonitorError("Windows denied ownership of the consumer. Close it and launch Studio again.")
         try:
+            if not process.is_running():
+                raise psutil.NoSuchProcess(process.pid)
             for group in [self.handle, *self.extra_handles]:
                 member = wintypes.BOOL()
                 if not self.kernel.IsProcessInJob(handle, group, ctypes.byref(member)):
@@ -164,23 +168,101 @@ class Studio:
         self.root = root
         self.job = job or ConsumerJob()
         try:
-            self.server = server or DashboardServer(root=root, on_start=self.start_consumer)
+            self.server = server or DashboardServer(root=root)
         except Exception:
             self.job.close()
             raise
         self.server.on_start = self.start_consumer
+        self.server.on_pause = self.pause_consumer
+        self.server.consumer_status = self.consumer_status
         self.thread = None
         self.lock = threading.RLock()
         self.closed = False
+        self.process = None
+        self.stop_request = None
+        self.paused = False
+
+    def consumer_status(self):
+        with self.lock:
+            running = self.process is not None and self.process.is_running()
+            if running and self.job is None:
+                state = "stopping"
+            elif running:
+                state = "running"
+            else:
+                state = "paused" if self.paused else "offline"
+            return {"running": running, "pid": self.process.pid if running else None, "state": state}
 
     def start_consumer(self):
         with self.lock:
             if self.closed:
                 raise monitor.MonitorError("Studio is closing.")
-            pid = monitor.start_consumer(self.root)
-            process = psutil.Process(pid)
-            self.job.attach(process)
+            if self.process is not None:
+                if self.process.is_running():
+                    if self.job is None:
+                        raise monitor.MonitorError("The previous consumer is still stopping. Try again shortly.")
+                    return self.process.pid
+                # The previous consumer may have died while a child was active.
+                self._stop_consumer()
+            if self.job is None:
+                self.job = ConsumerJob()
+            try:
+                pid = monitor.start_consumer(self.root)
+                self.process = psutil.Process(pid)
+                self.job.attach(self.process)
+            except (psutil.Error, OSError, monitor.MonitorError) as exc:
+                self._stop_consumer()
+                if isinstance(exc, monitor.MonitorError):
+                    raise
+                raise monitor.MonitorError("Could not start and enroll the production consumer.") from exc
+            self.paused = False
             return pid
+
+    def _forget_consumer(self):
+        self.process = None
+        if self.stop_request is not None:
+            with suppress(OSError):
+                self.stop_request.unlink(missing_ok=True)
+            self.stop_request = None
+
+    def _stop_consumer(self) -> bool:
+        process, forced, exit_code = self.process, False, None
+        try:
+            if process is not None and process.is_running():
+                request = self.root / "audio" / f"consumer-stop-{process.pid}.request"
+                request.parent.mkdir(parents=True, exist_ok=True)
+                # Refresh the timestamp if Windows reused a PID after a crash.
+                request.touch(exist_ok=True)
+                self.stop_request = request
+                exit_code = process.wait(timeout=PAUSE_TIMEOUT)
+        except psutil.NoSuchProcess:
+            pass
+        except (OSError, psutil.AccessDenied, psutil.TimeoutExpired):
+            forced = True
+        finally:
+            if self.job is not None:
+                self.job.close()
+                self.job = None
+        if forced:
+            try:
+                process.wait(timeout=2)
+            except psutil.NoSuchProcess:
+                pass
+            except (psutil.AccessDenied, psutil.TimeoutExpired):
+                return True  # Resume must wait for the old process to exit.
+        self._forget_consumer()
+        return forced or exit_code not in (None, 0)
+
+    def pause_consumer(self):
+        with self.lock:
+            if self.closed:
+                raise monitor.MonitorError("Studio is closing.")
+            self.paused = True
+            if self._stop_consumer():
+                raise monitor.MonitorError(
+                    "Studio closed the consumer process group without confirming release. "
+                    "Any unreleased job can resume after its lease expires."
+                )
 
     def start(self):
         self.start_consumer()
@@ -192,13 +274,97 @@ class Studio:
             if self.closed:
                 return
             self.closed = True
-            # Windows terminates each owned group and its descendants.
-            self.job.close()
+            self._stop_consumer()
+        try:
             if self.thread:
                 self.server.shutdown()
+        finally:
             self.server.server_close()
             if self.thread:
                 self.thread.join(timeout=3)
+
+
+def _tray_available():
+    user = ctypes.WinDLL("user32", use_last_error=True)
+    user.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+    user.FindWindowW.restype = wintypes.HWND
+    return bool(user.FindWindowW("Shell_TrayWnd", None))
+
+
+class StudioTray:
+    def __init__(self, restore, quit_studio):
+        # pywebview's WebView2 backend already loads Windows Forms via pythonnet.
+        from System.Drawing import SystemIcons
+        from System.Windows.Forms import ContextMenuStrip, NotifyIcon, ToolStripMenuItem
+
+        self.menu = ContextMenuStrip()
+        self.icon = NotifyIcon()
+        try:
+            open_item = ToolStripMenuItem("Open Studio")
+            open_item.Click += restore
+            quit_item = ToolStripMenuItem("Quit Studio")
+            quit_item.Click += quit_studio
+            self.menu.Items.Add(open_item)
+            self.menu.Items.Add(quit_item)
+            self.icon.Icon = SystemIcons.Application
+            self.icon.Text = TITLE
+            self.icon.ContextMenuStrip = self.menu
+            self.icon.DoubleClick += restore
+            self.icon.Visible = True
+        except Exception:
+            self.close()
+            raise
+
+    def close(self):
+        self.icon.Dispose()
+        self.menu.Dispose()
+
+
+class StudioWindow:
+    def __init__(self, studio, window):
+        self.studio = studio
+        self.window = window
+        self.tray = None
+        self.quit_lock = threading.Lock()
+        self.quitting = False
+        self.allow_close = False
+
+    def restore(self, *_):
+        self.window.show()
+        self.window.restore()
+
+    def closing(self):
+        # pywebview dispatches its closing event synchronously on the UI thread.
+        if self.allow_close:
+            if self.tray:
+                self.tray.close()
+                self.tray = None
+            return
+        if not self.quitting:
+            try:
+                if _tray_available():
+                    if self.tray is None:
+                        self.tray = StudioTray(self.restore, self.quit)
+                    self.window.hide()
+                    return False
+            except Exception:
+                pass  # Keep a visible taskbar entry if the tray cannot be created.
+            self.window.minimize()
+        return False
+
+    def quit(self, *_):
+        with self.quit_lock:
+            if self.quitting:
+                return
+            self.quitting = True
+        threading.Thread(target=self._quit, daemon=True).start()
+
+    def _quit(self):
+        try:
+            self.studio.close()
+        finally:
+            self.allow_close = True
+            self.window.destroy()
 
 
 def main():
@@ -228,8 +394,9 @@ def main():
             # credentials must be attached before its renderer sends the request.
             window.events.request_sent = Event(window, True)
             window.events.request_sent += request_sent
-            window.events.closing += studio.close
-            studio.server.on_close = window.destroy
+            studio_window = StudioWindow(studio, window)
+            window.events.closing += studio_window.closing
+            studio.server.on_close = studio_window.quit
             studio.start()
             webview.start(gui="edgechromium", private_mode=True, storage_path=profile, debug=False)
     except Exception as exc:

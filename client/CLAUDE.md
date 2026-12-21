@@ -69,6 +69,15 @@ npm run build:web
   account changes, and expired sessions clear account-specific state. See
   `plans/user-library-client.md` for the My books and import flow.
   `plans/user-book-reader.md` specifies upload routing and account-scoped playback.
+- The web owner can import articles from My books. Capture is an explicit
+  clipboard handoff from the bookmarklet or optional Chromium extension in
+  `public/article-capture/`. Both use the same visible DOM walker. The React
+  form reviews and edits typed blocks, including rectangular tables, and
+  submits private JSON with explicit consent through the same-origin session.
+  Standard jobs, retry, and account-state cleanup use the existing library.
+  The native share target reads raw selected text only, then uses explicit
+  copy and paste into the signed-in web form. Resolving an incoming share
+  with Expo can fetch a URL, so do not use that API for article intake.
 - `components/BookOwnerActions.tsx` provides published-book owner controls. It
   loads the exact indexed source through the authenticated book management API,
   offers standard regeneration and confirmed paid expressive regeneration, polls

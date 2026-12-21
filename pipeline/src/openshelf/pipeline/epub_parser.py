@@ -410,6 +410,9 @@ def _is_spoken(element) -> bool:
     for node in [element] + list(element.parents):
         if _epub_types(node) & _SKIP_EPUB_TYPES:
             return False
+        if (node.name == "aside" and node.has_attr("data-article-attribution")
+                and node.parent.name == "article" and node.parent.has_attr("data-openshelf-article")):
+            return False
     return True
 
 
@@ -426,6 +429,11 @@ def _is_heading_tag(tag) -> bool:
     return tag.name in _HEADING_TAGS or bool(_epub_types(tag) & _HEADING_EPUB_TYPES)
 
 
+def _is_article_title(tag) -> bool:
+    return (tag.name == "h1" and tag.has_attr("data-article-title")
+            and tag.parent.name == "article" and tag.parent.has_attr("data-openshelf-article"))
+
+
 def _leading_heading_tags(candidate, excluded_roots: Iterable | None = None) -> list:
     headings = []
     for tag in iter_content_tags(candidate, excluded_roots):
@@ -434,6 +442,8 @@ def _leading_heading_tags(candidate, excluded_roots: Iterable | None = None) -> 
             continue
         if _is_heading_tag(tag):
             headings.append(tag)
+            if _is_article_title(tag):
+                break
             continue
         break
     return headings
@@ -499,6 +509,8 @@ def _classify_candidate(
     heading_texts: list[str],
     nav_label: str,
 ) -> tuple[str, int | None, str]:
+    if heading_tags and _is_article_title(heading_tags[0]):
+        return "chapter", None, ""
     semantic = _semantic_type_for_node(candidate)
     if semantic is None:
         semantic = next(
@@ -719,15 +731,20 @@ def parse_epub(epub_path: str) -> list[Section]:
             sequence = len(sections) + 1
             elements, heading_indexes = _extract_content_elements(candidate, sequence, excluded)
             heading_ids = [elements[index].id for index in heading_indexes]
-            heading = _build_heading(
-                section_type,
-                ordinal,
-                heading_texts,
-                inline_title,
-                nav_label,
-                language,
-                heading_ids,
-            )
+            if heading_tags and _is_article_title(heading_tags[0]):
+                article_title = heading_texts[0]
+                heading = SectionHeading(display_title=article_title, spoken_text=article_title,
+                                         element_ids=heading_ids)
+            else:
+                heading = _build_heading(
+                    section_type,
+                    ordinal,
+                    heading_texts,
+                    inline_title,
+                    nav_label,
+                    language,
+                    heading_ids,
+                )
             body_elements = [
                 element
                 for element in elements

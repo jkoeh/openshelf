@@ -204,26 +204,37 @@ attempt. The heartbeat reports lease activity independently of audio progress.
 If the run cannot be matched, Studio shows only the available queue information.
 Account documents always omit local detail. No new cloud telemetry is sent.
 
-An expired running lease is labeled stuck; a long but heartbeating job is
-still working. Only a queued job may be set high/normal priority. Cancel asks
+An expired running lease is labeled stuck. Resume generation starts the local
+consumer if it is paused or offline. A compatible consumer can reclaim an
+expired lease when the attempt limit allows it, using the same build and any
+local checkpoints. A long but heartbeating job is still working. Only a queued
+job may be set high/normal priority. Cancel asks
 for confirmation, revokes its Worker lease, and the PC stops a running child at
 its next heartbeat. Failed/canceled jobs with fewer than three attempts offer
 retry. Retry preserves the job and build, clears its error, and consumes a new
 daily start only when successfully requeued within the queue and daily caps.
-The dashboard can start
-the existing outbound consumer using
-`worker/.secrets/prod-pc-token`, and stop it only while idle (no running job or
-processing child). Launch starts the consumer automatically or adopts its existing
-process tree. Windows Job Objects with kill-on-close own all consumer children;
-pre-existing child groups receive their own object when Windows cannot merge
-their existing job hierarchies. Every handle is owned only by Studio;
-closing the window or Close Studio stops both the server and consumer immediately.
-Even an app crash closes the Job Object handle and kills its consumer descendants.
-An interrupted running job remains leased until expiry, then can be reclaimed
-within the existing three-attempt cap on
-the next launch and resumed under the existing fixed-build contract. Partial
-files are retained. Closing does not permanently cancel the book's queue job.
-Repeated launches focus the existing window via a per-checkout named mutex.
+**Pause generation** stops the local consumer from claiming more books. If a book
+is running, the consumer stops its processing tree before releasing the lease.
+The job returns to the front of the eligible queue with its existing attempt,
+build, and checkpoints. **Resume generation** restarts the consumer using
+`worker/.secrets/prod-pc-token`. Launch also starts the consumer or adopts the
+checkout's existing production consumer tree. These local controls stay
+available if Studio cannot load the remote queue.
+
+The title-bar X sends Studio to the Windows notification area and leaves generation
+running. Double-click the tray icon or choose **Open Studio** from its menu to
+restore the window. If the tray is unavailable, X minimizes to the taskbar.
+**Quit Studio** in the dashboard or tray menu pauses generation, shuts down the
+local server, and exits. Repeated launches restore the existing window via a
+per-checkout named mutex.
+
+Studio requests a graceful stop with `audio/consumer-stop-{pid}.request` for its
+owned consumer. It gives the consumer up to 12 seconds to stop and release its
+lease before closing its Windows Job Objects. Kill-on-close contains the exact
+consumer tree on timeout or app crash. Pre-existing child groups receive their
+own object when Windows cannot merge their job hierarchies. If the lease could
+not be released, the running job stays leased until expiry and can then be
+reclaimed within the attempt limit. Partial files remain available for resume.
 The isolated WebView profile is deleted on exit. Startup failures clean up acquired
 resources and show an actionable native message. The
 two tokens and the OpenAI key remain local and are never displayed or logged.
@@ -264,6 +275,19 @@ leased Worker route before starting the local DAG, and reports completion with
 stays separate from legacy publications and catalog repair. Studio displays
 only generic account-document metadata and hides owner job actions on these
 entries. The processing subprocess exposes no output to the Studio log.
+
+Article conversion runs in the same 60-second extraction subprocess and requires
+the article claim capability in addition to account document and language
+support. It consumes the leased capture locally with no network provider or
+model download. On the shipped path, cleanup and table narration are
+deterministic. Synthetic offline tests can inject an in-process `LLMClient`
+with its model version for at most one bounded uncertain-block decision and up
+to two attempts per table. A model budget reserves time for deterministic
+fallback and EPUB checks.
+Production captures, answers and decision files belong only in private
+upload-scoped working storage. The subprocess sends no prompts or text to the
+Studio log. Synthetic validation and replay tests run with
+`python -m unittest pipeline.tests.pipeline.test_article`.
 
 Earlier jobs that failed with `BOOK_TOO_LONG` can be retried through the owner
 API with the updated consumer. Retry keeps the original build ID and still

@@ -63,6 +63,14 @@ that prefix. The pipeline assigns `private, no-store` object metadata and
 skips `catalog.json` and the legacy publication sync. The Worker verifies the
 finished artifacts and decides accessibility and public listing at completion.
 
+Private web articles store canonical capture JSON at
+`owner-uploads/{uuid}/original.txt`. The upload and provenance identify the
+format as `article`, with `article_version: 1` in provenance. The shared
+physical key supports the existing document storage constraint. Only the
+leased processor can read original bytes. The validated early and annotated
+EPUBs use the same account paths as other uploads, with private access for the
+creator. Article preprocessing choices and model caches stay on the PC.
+
 ## `section_data.json`
 
 ```json

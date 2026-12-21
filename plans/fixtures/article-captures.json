@@ -1,0 +1,57 @@
+[
+  {
+    "name": "english plain text, ampersand, ordinary comparison and timestamp offset",
+    "valid": true,
+    "body": "{\"title\":\"Bench Notes & Data\",\"language\":\"en\",\"source_url\":\"https://example.invalid/notes?a=1&b=2\",\"captured_at\":\"2026-01-02T03:04:05.01+02:30\",\"blocks\":[{\"id\":\"one\",\"type\":\"paragraph\",\"text\":\"Seeds were sorted and 3 < 5 was written on the tray.\",\"linked_chars\":\"0000\"}]}"
+  },
+  {
+    "name": "Mandarin heading, ordered strings and rectangular table with blank cell",
+    "valid": true,
+    "body": "{\"title\":\"小小的实验\",\"author\":\"林真\",\"language\":\"zh\",\"source_url\":\"https://example.invalid/zh\",\"captured_at\":\"2026-01-02T03:04:05.123Z\",\"blocks\":[{\"id\":\"title-2\",\"type\":\"heading\",\"text\":\"步骤\"},{\"id\":\"list\",\"type\":\"list\",\"items\":[\"1. 洗净\",\"2. 晾干\"]},{\"id\":\"grid\",\"type\":\"table\",\"columns\":[\"任务\",\"分钟\"],\"rows\":[[\"洗净\",\"~3.5\"],[\"晾干\",\"\"]]},{\"id\":\"caption\",\"type\":\"caption\",\"text\":\"观察完成。\"}]}"
+  },
+  {
+    "name": "duplicate raw key even when value matches",
+    "valid": false,
+    "body": "{\"title\":\"Notes\",\"language\":\"en\",\"language\":\"en\",\"source_url\":\"https://example.invalid/notes\",\"captured_at\":\"2026-01-02T03:04:05Z\",\"blocks\":[{\"id\":\"one\",\"type\":\"paragraph\",\"text\":\"Test\"}]}"
+  },
+  {
+    "name": "credentialed source URL",
+    "valid": false,
+    "body": "{\"title\":\"Notes\",\"language\":\"en\",\"source_url\":\"https://guest:pass@example.invalid/notes\",\"captured_at\":\"2026-01-02T03:04:05Z\",\"blocks\":[{\"id\":\"one\",\"type\":\"paragraph\",\"text\":\"Test\"}]}"
+  },
+  {
+    "name": "escaped control character",
+    "valid": false,
+    "body": "{\"title\":\"Notes\",\"language\":\"en\",\"source_url\":\"https://example.invalid/notes\",\"captured_at\":\"2026-01-02T03:04:05Z\",\"blocks\":[{\"id\":\"one\",\"type\":\"paragraph\",\"text\":\"Test\\u0000\"}]}"
+  },
+  {
+    "name": "lone surrogate",
+    "valid": false,
+    "body": "{\"title\":\"Notes\",\"language\":\"en\",\"source_url\":\"https://example.invalid/notes\",\"captured_at\":\"2026-01-02T03:04:05Z\",\"blocks\":[{\"id\":\"one\",\"type\":\"paragraph\",\"text\":\"Test\\ud800\"}]}"
+  },
+  {
+    "name": "nested unexpected field",
+    "valid": false,
+    "body": "{\"title\":\"Notes\",\"language\":\"en\",\"source_url\":\"https://example.invalid/notes\",\"captured_at\":\"2026-01-02T03:04:05Z\",\"blocks\":[{\"id\":\"one\",\"type\":\"paragraph\",\"text\":\"Test\",\"markup\":\"x\"}]}"
+  },
+  {
+    "name": "markup in a table cell",
+    "valid": false,
+    "body": "{\"title\":\"Notes\",\"language\":\"en\",\"source_url\":\"https://example.invalid/notes\",\"captured_at\":\"2026-01-02T03:04:05Z\",\"blocks\":[{\"id\":\"one\",\"type\":\"table\",\"columns\":[\"Result\"],\"rows\":[[\"<b>Literal</b>\"]]}]}"
+  },
+  {
+    "name": "jagged table grid",
+    "valid": false,
+    "body": "{\"title\":\"Notes\",\"language\":\"en\",\"source_url\":\"https://example.invalid/notes\",\"captured_at\":\"2026-01-02T03:04:05Z\",\"blocks\":[{\"id\":\"one\",\"type\":\"table\",\"columns\":[\"Item\",\"Result\"],\"rows\":[[\"Seed\"]]}]}"
+  },
+  {
+    "name": "impossible leap day",
+    "valid": false,
+    "body": "{\"title\":\"Notes\",\"language\":\"en\",\"source_url\":\"https://example.invalid/notes\",\"captured_at\":\"2026-02-29T03:04:05Z\",\"blocks\":[{\"id\":\"one\",\"type\":\"paragraph\",\"text\":\"Test\"}]}"
+  },
+  {
+    "name": "link character hint exceeds UTF-16 visible length",
+    "valid": false,
+    "body": "{\"title\":\"Notes\",\"language\":\"en\",\"source_url\":\"https://example.invalid/notes\",\"captured_at\":\"2026-01-02T03:04:05Z\",\"blocks\":[{\"id\":\"one\",\"type\":\"paragraph\",\"text\":\"🌱\",\"linked_chars\":\"3\"}]}"
+  }
+]

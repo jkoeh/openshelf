@@ -1,0 +1,8 @@
+{
+	"manifest_version": 3,
+	"name": "OpenShelf Article Capture",
+	"version": "1.0.0",
+	"description": "Copy a visible article as text for private review in OpenShelf.",
+	"permissions": ["activeTab", "scripting", "clipboardWrite"],
+	"action": { "default_popup": "popup.html" }
+}

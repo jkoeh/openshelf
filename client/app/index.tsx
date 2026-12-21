@@ -36,7 +36,9 @@ export default function CatalogPage() {
 	const { user, session, adminSession, invalidateSession } = useOwner();
 	const [requestedPanel, setRequestedPanel] = useState<DocumentsPanel | null>(null);
 	const [signInPrompt, setSignInPrompt] = useState(0);
-	const panel = user && session ? requestedPanel : null;
+	const panel = user && session
+		? requestedPanel === "article" && !user.admin ? "library" : requestedPanel
+		: null;
 	const { refresh } = useLocalSearchParams<{ refresh?: string }>();
 	const requestVersion = useRef(0);
 

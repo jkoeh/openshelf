@@ -188,6 +188,25 @@ class DashboardTests(unittest.TestCase):
             start.assert_called_once_with(self.root)
         self.assertEqual(self.request("/api/execute", "POST", {})[0], 400)
 
+    def test_desktop_pause_and_resume_remain_available_during_queue_outage(self):
+        self.server.on_start = Mock()
+        self.server.on_pause = Mock()
+        self.server.on_close = Mock()
+        self.server.consumer_status = Mock(return_value={"running": True, "pid": 123, "state": "running"})
+        self.api.list_jobs.side_effect = monitor.MonitorError("Could not reach the production queue API.")
+        status, body, _ = self.request()
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["consumer"], self.server.consumer_status.return_value)
+        self.assertIn("Could not reach", json.loads(body)["queue_error"])
+        self.assertEqual(self.request("/api/consumer/pause", "POST", {}, Origin="https://evil.example")[0], 403)
+        self.assertEqual(self.request("/api/consumer/pause", "POST", {}, **{"X-Monitor-Token": ""})[0], 401)
+        self.server.on_pause.assert_not_called()
+        self.assertEqual(self.request("/api/consumer/pause", "POST", {})[0], 200)
+        self.assertEqual(self.request("/api/consumer/resume", "POST", {})[0], 200)
+        self.assertEqual(self.request("/api/consumer/stop", "POST", {})[0], 400)
+        self.server.on_pause.assert_called_once_with()
+        self.server.on_start.assert_called_once_with()
+
 
 class StopTests(unittest.TestCase):
     def test_busy_consumer_is_not_terminated(self):

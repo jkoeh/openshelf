@@ -1,5 +1,12 @@
 import { createRoute, z } from "@hono/zod-openapi";
+import type { Context } from "hono";
 import { createMiddleware } from "hono/factory";
+import {
+	ARTICLE_VERSION,
+	ArticleCapture,
+	MAX_ARTICLE_BYTES,
+	articleJsonIssue,
+} from "../schemas/article";
 import { ErrorSchema } from "../schemas/error";
 import type { Env } from "../types";
 import { createOpenAPIApp } from "../utils/openapi-app";
@@ -11,6 +18,7 @@ import {
 	UploadId,
 	isValidDocument,
 	originalDocumentKey,
+	readBoundedBytes,
 	readingEpubKey,
 	sha256Hex,
 } from "./owner-uploads";
@@ -27,6 +35,7 @@ const unavailable = { error: { code: "UNAVAILABLE", message: "Document uploads a
 const tooLarge = { error: { code: "TOO_LARGE", message: "Documents must be at most 16 MiB" } };
 const Visibility = z.enum(["private", "public"]);
 const UserUpload = OwnerUpload.extend({
+	format: OwnerUpload.shape.format.or(z.literal("article")),
 	visibility: Visibility,
 	reading_ready: z.boolean(),
 	job_id: z.string().nullable(),
@@ -45,7 +54,11 @@ const ImportForm = DocumentMeta.extend({
 		path: ["publish"],
 	});
 type Row = Omit<z.infer<typeof UserUpload>, "reading_ready"> & { reading_ready: 0 | 1 };
-const selectUploads = `SELECT u.id,u.source_id,b.title,b.author,b.language,u.format,u.created_at,
+const selectUploads = `SELECT u.id,u.source_id,b.title,b.author,b.language,
+	CASE WHEN u.format='txt' AND u.visibility='private' AND json_valid(b.provenance) THEN
+		CASE WHEN json_extract(b.provenance,'$.article_version')=${ARTICLE_VERSION}
+			AND json_extract(b.provenance,'$.format')='article' THEN 'article' ELSE u.format END
+	ELSE u.format END AS format,u.created_at,
 	b.author_slug,b.title_slug,u.visibility,(u.reading_sha256 IS NOT NULL) AS reading_ready,
 	(SELECT j.id FROM generation_jobs j WHERE j.source_id=u.source_id AND j.stage<>'deleted'
 	 ORDER BY j.created_at DESC,j.id DESC LIMIT 1) AS job_id
@@ -95,6 +108,43 @@ const authorizedForm = createMiddleware<UploadEnv>(async (c, next) => {
 	await next();
 });
 
+const ownerSignIn = { error: { code: "UNAUTHORIZED", message: "Owner browser sign-in required" } };
+const articleTooLarge = { error: { code: "TOO_LARGE", message: "Articles must be at most 1 MiB" } };
+const invalidArticle = (message: string) => ({ error: { code: "INVALID_ARTICLE", message } });
+
+const authorizedArticle = createMiddleware<UploadEnv>(async (c, next) => {
+	const db = c.env.JOB_DB;
+	if (!db) return c.json(unavailable, 503);
+	const user = await sessionUser(c.req.raw, c.env).catch(() => undefined);
+	if (user === undefined) return c.json(unavailable, 503);
+	if (!user?.admin) return c.json(ownerSignIn, 401);
+	c.set("uploadOwner", { userId: user.id, db });
+
+	if (c.req.header("X-Article-Consent") !== "yes") {
+		return c.json(invalidArticle("Personal-use processing consent is required"), 400);
+	}
+	const contentType = c.req.header("Content-Type") ?? "";
+	const encoding = c.req.header("Content-Encoding")?.toLowerCase();
+	if (
+		!/^application\/json(?:;\s*charset=(?:utf-8|"utf-8"))?$/iu.test(contentType) ||
+		(encoding !== undefined && encoding !== "identity")
+	) {
+		return c.json(invalidArticle("An uncompressed UTF-8 JSON body is required"), 400);
+	}
+	try {
+		const bytes = await readBoundedBytes(c.req.raw, MAX_ARTICLE_BYTES);
+		if (!bytes) return c.json(articleTooLarge, 413);
+		const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+		const issue = articleJsonIssue(text);
+		if (issue) return c.json(invalidArticle(issue), 400);
+		JSON.parse(text); // Keep syntax errors in the article route's safe error response.
+		c.req.raw = new Request(c.req.raw, { body: text });
+	} catch {
+		return c.json(invalidArticle("Invalid article JSON"), 400);
+	}
+	await next();
+});
+
 const create = createRoute({
 	method: "post",
 	path: "/",
@@ -104,6 +154,30 @@ const create = createRoute({
 	request: { body: { required: true, content: { "multipart/form-data": { schema: ImportForm } } } },
 	responses: {
 		201: { description: "Saved upload", content: { "application/json": { schema: UserUpload } } },
+		400: error,
+		401: error,
+		413: error,
+		429: error,
+		503: error,
+	},
+});
+const createArticle = createRoute({
+	method: "post",
+	path: "/articles",
+	tags: ["uploads"],
+	summary: "Save a reviewed article privately for the signed-in owner",
+	description:
+		"Requires a same-origin owner session. The UTF-8 request is limited to 1 MiB and the capture to 200,000 UTF-16 units. Request generation separately after saving.",
+	middleware: authorizedArticle,
+	request: {
+		headers: z.object({ "x-article-consent": z.literal("yes"), "x-csrf-token": z.string() }),
+		body: { required: true, content: { "application/json": { schema: ArticleCapture } } },
+	},
+	responses: {
+		201: {
+			description: "Saved private article",
+			content: { "application/json": { schema: UserUpload } },
+		},
 		400: error,
 		401: error,
 		413: error,
@@ -169,33 +243,30 @@ const reading = createRoute({
 	},
 });
 
-userUploads.openapi(create, async (c) => {
-	const { db, userId } = c.var.uploadOwner;
-	const { file, title, author, language, format, visibility, publish } = c.req.valid("form");
-	if (file.size > MAX_DOCUMENT_BYTES) return c.json(tooLarge, 413);
-	const bytes = new Uint8Array(await file.arrayBuffer());
-	if (!isValidDocument(bytes, format))
-		return c.json(
-			{
-				error: {
-					code: "INVALID_DOCUMENT",
-					message: "Use a text PDF, DOCX or nonempty UTF-8 TXT file",
-				},
-			},
-			400,
-		);
+type UploadInput = Pick<
+	z.infer<typeof UserUpload>,
+	"title" | "author" | "language" | "format" | "visibility"
+> & {
+	bytes: Uint8Array<ArrayBuffer>;
+	publish?: "yes";
+};
 
+async function saveUpload(c: Context<UploadEnv>, input: UploadInput) {
+	const { db, userId } = c.var.uploadOwner;
+	const { bytes, title, author, language, format, visibility, publish } = input;
+	const storedFormat = format === "article" ? "txt" : format;
 	const sha256 = await sha256Hex(bytes);
 	const id = crypto.randomUUID();
 	const source_id = `ownerupload:${id}`;
 	const now = Date.now();
 	const created_at = new Date(now).toISOString();
-	const key = originalDocumentKey(id, format);
+	const key = originalDocumentKey(id, storedFormat);
 	const provenance = JSON.stringify({
 		user_upload: true,
 		visibility,
 		upload_id: id,
 		format,
+		...(format === "article" ? { article_version: ARTICLE_VERSION } : {}),
 		sha256,
 		rights_acknowledged: true,
 		public_publication_acknowledged: publish === "yes",
@@ -237,7 +308,7 @@ userUploads.openapi(create, async (c) => {
 				.bind(
 					id,
 					source_id,
-					format,
+					storedFormat,
 					sha256,
 					bytes.length,
 					created_at,
@@ -277,7 +348,54 @@ userUploads.openapi(create, async (c) => {
 		},
 		201,
 	);
+}
+
+userUploads.openapi(create, async (c) => {
+	const { file, ...meta } = c.req.valid("form");
+	if (file.size > MAX_DOCUMENT_BYTES) return c.json(tooLarge, 413);
+	const bytes = new Uint8Array(await file.arrayBuffer());
+	if (!isValidDocument(bytes, meta.format))
+		return c.json(
+			{
+				error: {
+					code: "INVALID_DOCUMENT",
+					message: "Use a text PDF, DOCX or nonempty UTF-8 TXT file",
+				},
+			},
+			400,
+		);
+	return saveUpload(c, { ...meta, bytes });
 });
+
+userUploads.openapi(
+	createArticle,
+	async (c) => {
+		const capture = c.req.valid("json");
+		const bytes = new Uint8Array(
+			new TextEncoder().encode(
+				JSON.stringify({
+					...capture,
+					captured_at: new Date(capture.captured_at).toISOString(),
+				}),
+			),
+		);
+		return saveUpload(c, {
+			bytes,
+			title: capture.title,
+			author: capture.author ?? (capture.language === "zh" ? "作者不详" : "Unknown author"),
+			language: capture.language,
+			format: "article",
+			visibility: "private",
+		});
+	},
+	(result, c) => {
+		if (result.success) return;
+		const issue = result.error.issues[0];
+		const field = issue?.path.join(".") || "article";
+		const message = issue?.code === "custom" ? issue.message : "Invalid or unexpected value";
+		return c.json(invalidArticle(`${field}: ${message}`), 400);
+	},
+);
 
 userUploads.openapi(list, async (c) => {
 	const db = c.env.JOB_DB;

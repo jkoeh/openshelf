@@ -46,7 +46,23 @@
     "plugins": [
       "expo-router",
       "expo-web-browser",
-      "expo-audio"
+      "expo-audio",
+      [
+        "expo-sharing",
+        {
+          "ios": {
+            "enabled": true,
+            "activationRule": {
+              "supportsText": true,
+              "supportsWebUrlWithMaxCount": 1
+            }
+          },
+          "android": {
+            "enabled": true,
+            "singleShareMimeTypes": ["text/plain"]
+          }
+        }
+      ]
     ]
   }
 }

@@ -16,6 +16,45 @@ and upload rows are inserted together with the quota check. Saving an upload
 and requesting generation are separate, so a full queue leaves the original
 available to use when a slot opens.
 
+The platform owner can also submit a reviewed article to
+`POST /api/v1/uploads/articles`. The endpoint requires a current Google-backed
+owner browser session, the exact request origin, the session CSRF token, and
+`X-Article-Consent: yes` for personal-use processing. It saves a private import
+and returns the same upload shape with `format: article`. Request generation
+separately through the account job route. The creator retains access if the
+owner role is later removed.
+
+The article body accepts only uncompressed UTF-8 JSON. The Worker checks both
+declared and streamed request size against 1 MiB before parsing. A capture
+requires a title (300 UTF-16 units), optional author (200), language `en` or
+`zh`, an HTTP(S) attribution URL without credentials (2,048), an RFC 3339
+capture timestamp with a timezone, and 1 to 1,000 ordered blocks. The timestamp
+accepts up to three fractional digits and is stored in UTC with milliseconds.
+Absent author metadata resolves to
+`Unknown author` or `作者不详` in the upload response. Input text is preserved.
+
+Each block has a unique ASCII ID of 1 to 48 letters, digits, hyphens or
+underscores. Headings, paragraphs and captions have a nonblank `text` field.
+Lists have 1 to 100 nonblank strings in `items`. Those four types may supply
+`linked_chars`, a decimal string between zero and the UTF-16 length of their
+visible text. Up to 10 tables can contain 1 to 12 nonblank `columns` of up to 80
+units each and 1 to 100 equal-width `rows` of cells of up to 512 units each.
+Empty cells are allowed. Each block is limited to 8,000 visible units, and all
+string values together to 200,000 UTF-16 units. Duplicate keys, unexpected
+fields, invalid UTF-8 or Unicode, controls, markup and unsupported shapes are
+rejected before storage. Errors name a field or block without returning text.
+Both runtimes check the same [synthetic capture fixtures](../../plans/fixtures/article-captures.json).
+
+Canonical article JSON is stored in the existing `original.txt` key with its
+SHA-256 digest and byte count. The D1 upload format is `txt` for schema
+compatibility. Source provenance records `format: article`, `article_version: 1`,
+private visibility, the upload ID, digest and account processing consent.
+Publication consent is false. Creator upload reads take the logical format
+from this provenance. The source index keeps its inert placeholder URL, and
+the storage bytes count toward the same account quota as other originals.
+The leased internal original download returns these bytes through the existing
+endpoint. The Worker never fetches the attribution URL.
+
 An account upload uses the existing `ownerupload:{uuid}` source identity and
 `owner-uploads/{uuid}/original.{format}` original key. Its source stays hidden
 from public discovery in both visibility modes. D1 links the upload to its

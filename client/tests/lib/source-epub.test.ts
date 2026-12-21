@@ -21,8 +21,8 @@ describe("immediate reading", () => {
 			),
 		);
 		expect(parseSourceEpub(bytes)).toEqual([
-			{ title: "First", paragraphs: ["First", "Tea & biscuits."] },
-			{ title: "Later", paragraphs: ["Later", "A quiet page."] },
+			{ title: "First", blocks: ["First", "Tea & biscuits."] },
+			{ title: "Later", blocks: ["Later", "A quiet page."] },
 		]);
 	});
 	it("rejects invalid books with no reading content", () => {
@@ -41,8 +41,8 @@ describe("immediate reading", () => {
 			Object.fromEntries(Object.entries(files).map(([name, text]) => [name, strToU8(text)])),
 		);
 		expect(parseSourceEpub(bytes)).toEqual([
-			{ title: "第十回", paragraphs: ["第十回", "天地玄黃，你好！"], language: "zh" },
-			{ title: "第二回", paragraphs: ["第二回", "宇宙洪荒。"], language: "zh" },
+			{ title: "第十回", blocks: ["第十回", "天地玄黃，你好！"], language: "zh" },
+			{ title: "第二回", blocks: ["第二回", "宇宙洪荒。"], language: "zh" },
 		]);
 	});
 	it("restores indented legacy Chinese paragraphs without spaces inside hard-wrapped words", () => {
@@ -52,7 +52,7 @@ describe("immediate reading", () => {
 		expect(parseSourceEpub(bytes)[0]).toEqual({
 			title: "第一回",
 			language: "zh",
-			paragraphs: [
+			blocks: [
 				"第一回",
 				"——————",
 				"此開卷第一回也，因曾歷過一番夢幻之后。",
@@ -69,8 +69,52 @@ describe("immediate reading", () => {
 		expect(parseSourceEpub(bytes)[0]).toEqual({
 			title: "Verse",
 			language: "en",
-			paragraphs: ["Verse", "First line.\nSecond line.", "  exact\n    spacing"],
+			blocks: ["Verse", "First line.\nSecond line.", "  exact\n    spacing"],
 		});
+	});
+	it("keeps the article table and its associated note together in reading order", () => {
+		const bytes = readingFixture(
+			`<h1>Drying times</h1><p>Before the table.</p>
+			<figure data-article-table="">
+				<table aria-describedby="article-table-note-1">
+					<thead><tr><th>Task</th><th>Version</th><th>Time &amp; units</th></tr></thead>
+					<tbody><tr><td>&lt;drying&gt;</td><td>005.70</td><td>8.0</td></tr>
+					<tr><td>Setting</td><td></td><td>8.0</td></tr></tbody>
+				</table>
+				<div id="article-table-note-1" data-article-table-note="">
+					<p>Three columns and two rows.</p><p>Read each row in order.</p>
+				</div>
+			</figure><p>After the table.</p>
+			<aside data-article-attribution=""><p>Source: https://example.test/a</p><p>Captured: 2026-12-21</p></aside>`,
+			"en",
+		);
+		expect(parseSourceEpub(bytes)[0].blocks).toEqual([
+			"Drying times",
+			"Before the table.",
+			{
+				columns: ["Task", "Version", "Time & units"],
+				rows: [
+					["<drying>", "005.70", "8.0"],
+					["Setting", "", "8.0"],
+				],
+				note: ["Three columns and two rows.", "Read each row in order."],
+			},
+			"After the table.",
+			"Source: https://example.test/a",
+			"Captured: 2026-12-21",
+		]);
+	});
+	it("keeps the note readable when the article table association is invalid", () => {
+		const bytes = readingFixture(
+			`<figure data-article-table="">
+				<table aria-describedby="missing">
+					<thead><tr><th>Task</th></tr></thead><tbody><tr><td>Setting</td></tr></tbody>
+				</table>
+				<div id="other" data-article-table-note=""><p>Visible note.</p></div>
+			</figure>`,
+			"en",
+		);
+		expect(parseSourceEpub(bytes)[0].blocks).toEqual(["Visible note."]);
 	});
 	it("uses OPF language before a URL hint", () => {
 		expect(parseSourceEpub(readingFixture("<p>English text.</p>", "en"), "zh")[0].language).toBe(

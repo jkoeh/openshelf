@@ -39,6 +39,13 @@ DOCX uses standard-library ZIP/XML parsing, rejects DTD/entities in supported XM
 encodings, and executes no macros or external resources. Extraction runs in a
 60-second subprocess; pypdf configuration limits decoded stream sizes and parsing.
 
+Web articles use a separate bounded plain-text JSON capture. `article.py`
+validates the closed block contract, removes clear boilerplate and pins
+preprocessing decisions privately by upload. `article_table.py` preserves
+each grid and produces verified English or Mandarin narration. Adaptation is
+offline under the document conversion deadline. The attribution URL stays inert.
+Only the private reading EPUB enters the normal account narration DAG.
+
 Signed-in account uploads reuse document extraction. The PC claims them only
 with `user_documents` capability, uses its lease to access the original and
 upload the validated reading EPUB, and synthesizes with a fixed local Kokoro
@@ -139,15 +146,21 @@ under `pipeline/src/openshelf/pipeline/engines/`.
   POST requires same-origin JSON, and there is no CORS. CSP disallows framing
   and external scripts. Dashboard assets are included as Python package data.
   Secrets are redacted from log tails before transmission.
-  Failed/canceled jobs can be retried. Stopping the consumer is allowed only
-  when no running job or synthesis child exists. job_monitor_desktop.py owns the
+  Failed/canceled jobs can be retried. Idle stop requires no active synthesis.
+  Pause and Quit request a graceful stop with a local PID-specific
+  `audio/consumer-stop-{pid}.request` marker. The consumer checks for its
+  own marker and the Windows virtualenv launcher's marker during polls and
+  synthesis. Stop and wait for the child before returning the live lease to
+  the Worker. A released job resumes on the same attempt and build, ahead of
+  newly queued work. A rejected release never finishes or cancels the job.
+  job_monitor_desktop.py owns the
   window, server, and exact production consumer tree via a Windows Job Object
   with kill-on-close (separate Job Objects cover pre-existing child groups when
   Windows cannot merge their job hierarchies). Launch starts or adopts the consumer; repeated launches
   focus the existing window using a per-checkout named mutex. Closing the window
-  or Close Studio stops both services and all consumer descendants, even during
-  synthesis. A killed job's lease expires and can be reclaimed on the next launch
-  within the existing three-attempt cap;
+  minimizes Studio to the tray. Quit stops both services and owned descendants
+  after a bounded wait. Unexpected termination still uses lease expiry and
+  the three-attempt cap. In both cases,
   partial output is retained for the existing fixed-build resume contract.
   The outbound consumer also terminates and waits for the complete synthesis
   descendant tree on cancellation, lease failure or exceptions, including the

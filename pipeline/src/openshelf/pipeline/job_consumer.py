@@ -306,7 +306,7 @@ class JobAPI:
             headers={"Authorization": f"Bearer {self.token}", "Content-Type": "application/json",
                      "User-Agent": "OpenShelf/1.0 (+https://github.com/jkoeh/openshelf)"},
         )
-        with urllib.request.urlopen(request, timeout=30) as response:
+        with urllib.request.urlopen(request, timeout=6 if path.endswith("/release") else 30) as response:
             return json.load(response)
 
     def upload_source_epub(self, source_id: str, path: Path) -> dict:
@@ -414,6 +414,35 @@ def mandarin_runtime(device: str) -> str | None:
         return None
 
 
+class PauseRequested(Exception):
+    """Cooperative exit. Never report a user pause as a failed generation."""
+
+
+def pause_point(audio_root: Path) -> None:
+    # On Windows the venv launcher PID can be the parent of the interpreter.
+    pids = (os.getpid(), os.getppid()) if os.name == "nt" else (os.getpid(),)
+    for pid in pids:
+        marker = audio_root / f"consumer-stop-{pid}.request"
+        if marker.is_file():
+            import psutil
+            try:
+                if marker.stat().st_mtime < psutil.Process(pid).create_time():
+                    continue  # A previous Studio process used this PID.
+            except (FileNotFoundError, psutil.NoSuchProcess):
+                continue
+            except psutil.AccessDenied:
+                if pid != os.getpid():
+                    continue
+            marker.unlink(missing_ok=True)
+            raise PauseRequested
+
+
+def wait_for_work(seconds: int) -> None:
+    for _ in range(seconds):
+        pause_point(PROJECT_ROOT / "audio")
+        time.sleep(1)
+
+
 def process_job(api: JobAPI, job: dict, *, download_root: Path, audio_root: Path, device: str,
                 mandarin_python: str | None = None, english_python: str | None = None) -> None:
     source_id = job["source_id"]
@@ -424,8 +453,15 @@ def process_job(api: JobAPI, job: dict, *, download_root: Path, audio_root: Path
     lease = job["lease_token"]
     route = f"/internal/generation-jobs/{job['id']}"
     try:
+        pause_point(audio_root)
         mode = job.get("mode", "standard")
         visibility = None
+        article = proof.get("format") == "article" or "article_version" in proof
+        if article and (not owner_document or not user_document or proof.get("visibility") != "private"
+                        or proof.get("format") != "article" or type(proof.get("article_version")) is not int
+                        or proof["article_version"] != 1):
+            raise ValueError("invalid private article job")
+        article_data = None
         if user_document:
             upload_id = validate_upload_id(proof.get("upload_id"))
             visibility = proof.get("visibility")
@@ -451,9 +487,17 @@ def process_job(api: JobAPI, job: dict, *, download_root: Path, audio_root: Path
                 raise ValueError("owner document lacks rights/publication acknowledgement")
             if not epub.exists():
                 if user_document:
-                    prepare_owner_epub(api, job, epub, visibility=visibility)
+                    original = prepare_owner_epub(api, job, epub, visibility=visibility, audio_root=audio_root)
+                    if article:
+                        article_data = original
                 else:
-                    prepare_owner_epub(api, job, epub)
+                    prepare_owner_epub(api, job, epub, audio_root=audio_root)
+            elif article:
+                # Recheck the cached reading copy against the leased original on resume.
+                article_data = api.download_owner_document(upload_id, lease_token=lease)
+                if hashlib.sha256(article_data).hexdigest() != proof.get("sha256"):
+                    raise ValueError("article capture hash mismatch")
+        pause_point(audio_root)
         cached_proof = job.get("epub_sha256")
         if not cached_proof and not owner_document:
             verify_public_domain(source_id)
@@ -469,6 +513,8 @@ def process_job(api: JobAPI, job: dict, *, download_root: Path, audio_root: Path
             owner_metadata = {"title": job["title"], "author": job["author"], "language": job.get("language", "en")}
             if user_document:
                 owner_metadata["visibility"] = visibility
+            if article:
+                owner_metadata["article_data"] = article_data
             validate_owner_epub(epub, source_id, proof.get("sha256", ""), **owner_metadata)
         if cached_proof:
             if hashlib.sha256(epub.read_bytes()).hexdigest() != cached_proof:
@@ -482,6 +528,7 @@ def process_job(api: JobAPI, job: dict, *, download_root: Path, audio_root: Path
         if normalize_language(read_book_metadata(str(epub)).get("language", "en")) != language:
             raise ValueError("EPUB language does not match indexed edition")
         check_spoken_text(epub)
+        pause_point(audio_root)
         if user_document:
             api.post(route + "/heartbeat", {"lease_token": lease})
             api.upload_document_reading(upload_id, epub, lease_token=lease)
@@ -518,6 +565,7 @@ def process_job(api: JobAPI, job: dict, *, download_root: Path, audio_root: Path
             command += ["--user-upload-id", upload_id, "--cast-mode", "solo", "--performance-direction", "off"]
         if (build_dir / "run.json").exists():
             command.append("--resume")
+        pause_point(audio_root)
         api.post(route + "/progress", {"lease_token": lease, "stage": "synthesis"})
         env = os.environ.copy()
         env["OPENSHELF_API_BASE"] = api.base
@@ -535,6 +583,7 @@ def process_job(api: JobAPI, job: dict, *, download_root: Path, audio_root: Path
         try:
             while child.poll() is None:
                 time.sleep(1)
+                pause_point(audio_root)
                 if time.monotonic() - last_attempt >= 30:
                     last_attempt = time.monotonic()
                     try:
@@ -556,6 +605,13 @@ def process_job(api: JobAPI, job: dict, *, download_root: Path, audio_root: Path
             raise
         api.post(route + "/finish", {"lease_token": lease, "success": True,
                                       "author_slug": author_slug, "title_slug": title_slug})
+    except PauseRequested:
+        # The child cleanup above must finish before another lease can be granted.
+        try:
+            api.post(route + "/release", {"lease_token": lease})
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise PauseRequested("release unconfirmed") from exc
+        raise
     except Exception as exc:
         # Never include the API token, EPUB URL, or arbitrary exception text in a job.
         try:
@@ -597,7 +653,8 @@ def terminate_child_tree(child) -> None:
     child.wait(timeout=20)
 
 
-def prepare_owner_epub(api: JobAPI, job: dict, epub: Path, *, visibility: str | None = None) -> None:
+def prepare_owner_epub(api: JobAPI, job: dict, epub: Path, *, visibility: str | None = None,
+                       audio_root: Path | None = None) -> bytes:
     """Extract in a bounded subprocess so parsers cannot stall the consumer lease."""
     from openshelf.pipeline.owner_documents import InvalidOwnerDocument
     proof = job["provenance"]
@@ -618,7 +675,14 @@ def prepare_owner_epub(api: JobAPI, job: dict, epub: Path, *, visibility: str | 
                 "sha256": proof["sha256"]}
     if visibility is not None:
         metadata["visibility"] = visibility
+    if proof["format"] == "article":
+        metadata["article_cache_dir"] = str(epub.parent)
     env = os.environ.copy()
+    if proof["format"] == "article":
+        env = {k: v for k, v in env.items() if k.upper() in {
+            "SYSTEMROOT", "WINDIR", "PATH", "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL",
+        }}
+        env["PYTHON_DOTENV_DISABLED"] = "1"
     env["PYTHONPATH"] = str(PROJECT_ROOT / "pipeline" / "src") + os.pathsep + env.get("PYTHONPATH", "")
     try:
         api.post(route, {"lease_token": job["lease_token"]})
@@ -626,13 +690,26 @@ def prepare_owner_epub(api: JobAPI, job: dict, epub: Path, *, visibility: str | 
                                  stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env,
                                  cwd=PROJECT_ROOT)
         try:
-            child.communicate(json.dumps(metadata).encode(), timeout=60)
+            payload = json.dumps(metadata).encode()
+            deadline = time.monotonic() + 60
+            while True:
+                if audio_root is not None:
+                    pause_point(audio_root)
+                try:
+                    child.communicate(payload, timeout=1 if audio_root is not None else 60)
+                    break
+                except subprocess.TimeoutExpired:
+                    if audio_root is None or time.monotonic() >= deadline:
+                        raise
+                    payload = None  # communicate resumes the original write on retry.
         except subprocess.TimeoutExpired as exc:
             terminate_child_tree(child)
             raise InvalidOwnerDocument("document extraction exceeded 60 seconds") from exc
         except BaseException:
             terminate_child_tree(child)
             raise
+        if proof["format"] == "article" and child.returncode == 3:
+            raise InvalidOwnerDocument("article has no readable content after cleanup")
         if child.returncode != 0:
             raise InvalidOwnerDocument("document could not be extracted within supported limits")
         pending.replace(epub)
@@ -640,6 +717,7 @@ def prepare_owner_epub(api: JobAPI, job: dict, epub: Path, *, visibility: str | 
         original.unlink(missing_ok=True)
         pending.unlink(missing_ok=True)
     api.post(route, {"lease_token": job["lease_token"]})
+    return data
 
 
 def document_runtime_ready() -> bool:
@@ -747,23 +825,35 @@ def main(argv=None) -> int:
         print("Configured English runtime is unavailable; standard English jobs remain queued", file=sys.stderr)
     if args.sync_pages:
         print(f"Indexed {sync_gutenberg(api, args.sync_pages)} Gutenberg editions")
+    try:
+        return consume(api, args, mandarin_python, english_python, documents_ready, english_ready)
+    except PauseRequested as pause:
+        if pause.__cause__:
+            print("Release unconfirmed. Check the queue for lease recovery.", file=sys.stderr)
+            return 2
+        return 0
+
+
+def consume(api, args, mandarin_python, english_python, documents_ready, english_ready) -> int:
     recovery_paused = False
     while True:
         try:
+            pause_point(PROJECT_ROOT / "audio")
             if production_recovery_active():
                 if not recovery_paused:
                     print("Local source recovery owns audio generation; ordinary consumer is waiting", flush=True)
                     recovery_paused = True
                 if args.once:
                     return 0
-                time.sleep(45)
+                wait_for_work(45)
                 continue
             if recovery_paused:
                 print("Local source recovery finished; ordinary queue polling resumed", flush=True)
                 recovery_paused = False
             job = api.post("/internal/generation-jobs/claim", {
                 "expressive": bool(OPENAI_API_KEY), "mandarin": bool(mandarin_python),
-                "documents": documents_ready, "user_documents": documents_ready, "english": english_ready})["job"]
+                "documents": documents_ready, "user_documents": documents_ready,
+                "articles": documents_ready, "english": english_ready})["job"]
             if job:
                 source_label = "account document" if (job.get("provenance") or {}).get("user_upload") else job["source_id"]
                 print(f"Processing {source_label} ({job['id']})", flush=True)
@@ -773,13 +863,13 @@ def main(argv=None) -> int:
             elif args.once:
                 return 0
             else:
-                time.sleep(45)
+                wait_for_work(45)
         except KeyboardInterrupt:
             return 130
         except (urllib.error.URLError, OSError, RuntimeError, ValueError) as exc:
             print(f"Consumer error: {type(exc).__name__}", file=sys.stderr)
             if args.once:
                 return 1
-            time.sleep(60)
+            wait_for_work(60)
         if args.once:
             return 0

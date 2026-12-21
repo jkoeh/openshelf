@@ -125,6 +125,15 @@ Element IDs use `sec{sequence}-el{index:04d}` and remain stable within a parse.
 There is no whole-document fallback paragraph. Div-based EPUBs preserve
 meaningful leaf block boundaries and IDs.
 
+Private article EPUBs use one semantic article section with the imported title
+as the leading heading and source subheadings as body elements. The table's
+header and data cells contain direct text in a figure. Only the figure's
+separate narration paragraphs enter the spoken body. The attribution is
+visible text in a non-spoken aside. Conversion verifies that every spoken note
+paragraph appears once in source order and that a readable body survives.
+Section discovery and the existing 50-unit floor for unrecognized sections
+still apply.
+
 ## Alice regression
 
 The Standard Ebooks edition parses as:

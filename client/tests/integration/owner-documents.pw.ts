@@ -1,7 +1,13 @@
+import { spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { type Page, expect, test } from "@playwright/test";
 import { strToU8, zipSync } from "fflate";
 import {
 	type Edition,
+	api,
 	apiBase,
 	pcToken,
 	startHarness,
@@ -15,8 +21,8 @@ test.afterAll(async () => {
 	await harness?.stop();
 });
 
-async function signedIn(page: Page) {
-	const { cookie } = await harness.signIn();
+async function signedIn(page: Page, article = false) {
+	const { cookie } = await harness.signIn(article);
 	const [name, value] = cookie.split("=");
 	await page.context().addCookies([
 		{
@@ -31,8 +37,149 @@ async function signedIn(page: Page) {
 	]);
 	await page.goto("/");
 	await expect(page.getByRole("button", { name: "Account", exact: true })).toBeVisible();
-	await page.getByRole("button", { name: "Import document", exact: true }).click();
+	if (article) await page.getByRole("button", { name: "My books", exact: true }).click();
+	await page
+		.getByRole("button", {
+			name: article ? "Import article" : "Import document",
+			exact: true,
+		})
+		.click();
 }
+
+test("private article survives release, real EPUB conversion and playback", async ({ page }) => {
+	const capture = {
+		title: "Workshop measurements",
+		author: "Fixture Writer",
+		source_url: "https://unreachable.invalid/workshop",
+		captured_at: "2026-06-01T00:00:00.000Z",
+		language: "en",
+		blocks: [
+			{
+				id: "p",
+				type: "paragraph",
+				text: "We measured the time needed for each task in the workshop.",
+			},
+			{
+				id: "t",
+				type: "table",
+				columns: ["Task", "Time"],
+				rows: [
+					["Polishing", "8 minutes"],
+					["Drying", "12 minutes"],
+				],
+			},
+		],
+	};
+	await signedIn(page, true);
+	await page
+		.getByLabel("Paste an OpenShelf capture or article text")
+		.fill("OpenShelf article v1\n" + JSON.stringify(capture));
+	await page.getByRole("button", { name: "Review capture" }).click();
+	await page.getByRole("checkbox", { name: /permission to process/i }).click();
+	const saved = page.waitForResponse(
+		(r) => r.url().endsWith("/api/v1/uploads/articles") && r.request().method() === "POST",
+	);
+	const queued = page.waitForResponse(
+		(r) => r.url().endsWith("/api/v1/generation-jobs") && r.request().method() === "POST",
+	);
+	await page.getByRole("button", { name: "Save privately and narrate" }).click();
+	const uploadResponse = await saved;
+	expect(uploadResponse.status(), await uploadResponse.text()).toBe(201);
+	const upload = await uploadResponse.json();
+	expect(upload).toMatchObject({ format: "article", visibility: "private" });
+	expect((await queued).ok()).toBe(true);
+	expect(await harness.claim(false, true, true)).toBeNull();
+	const first = await harness.claim(false, true, true, true);
+	if (!first) throw new Error("Article was not queued");
+	const original = (token: string) =>
+		fetch(`${apiBase}/internal/uploads/${upload.id}`, {
+			headers: { Authorization: `Bearer ${pcToken}`, "X-Lease-Token": token },
+		});
+	await api(
+		`/internal/generation-jobs/${first.id}/release`,
+		{ lease_token: first.lease_token },
+		pcToken,
+	);
+	const resumed = await harness.claim(false, true, true, true);
+	if (!resumed) throw new Error("No released job");
+	expect(resumed).toMatchObject({
+		id: first.id,
+		build_id: first.build_id,
+		attempts: 1,
+		provenance: { article_version: 1, format: "article" },
+	});
+	expect((await original(first.lease_token)).status).toBe(404);
+	const bytes = await (await original(resumed.lease_token)).arrayBuffer();
+	const root = resolve(__dirname, "../../..");
+	const localPython = join(
+		root,
+		".venv",
+		process.platform === "win32" ? "Scripts/python.exe" : "bin/python",
+	);
+	const folder = await mkdtemp(join(tmpdir(), "openshelf-article-"));
+	try {
+		const source = join(folder, "capture.json");
+		const target = join(folder, "reading.epub");
+		await writeFile(source, Buffer.from(bytes));
+		const converter = spawnSync(
+			existsSync(localPython) ? localPython : "python",
+			["-m", "openshelf.pipeline.owner_documents", source, target],
+			{
+				cwd: root,
+				timeout: 30000,
+				windowsHide: true,
+				env: {
+					...process.env,
+					PYTHONPATH: join(root, "pipeline/src"),
+					PYTHON_DOTENV_DISABLED: "1",
+				},
+				input: JSON.stringify({
+					format: "article",
+					title: upload.title,
+					author: upload.author,
+					visibility: "private",
+					language: "en",
+					source_id: resumed.source_id,
+					sha256: (resumed.provenance as { sha256?: string }).sha256,
+				}),
+			},
+		);
+		expect(converter.status, converter.error?.message || converter.stderr?.toString()).toBe(0);
+		await harness.uploadReading(resumed, await readFile(target));
+	} finally {
+		await rm(folder, { recursive: true, force: true });
+	}
+	await page.goto(`/source/${upload.id}?upload=1`);
+	await expect(page.getByText("Polishing", { exact: true })).toBeVisible();
+	await expect(page.getByText("12 minutes", { exact: true })).toBeVisible();
+	await expect(page.getByText(/eight minutes/i).first()).toBeVisible();
+	const outsider = await harness.signIn();
+	const restricted = async (path: string) =>
+		fetch(apiBase + path, { headers: { Cookie: outsider.cookie } });
+	expect((await restricted(`/uploads/${upload.id}/reading`)).status).toBe(404);
+	const published = await harness.publish(
+		{
+			source_id: resumed.source_id,
+			title: upload.title,
+			author: upload.author,
+			language: "en",
+			epub_url: "https://openshelf.invalid/fixture",
+			labels: ["Workshop"],
+			texts: ["Polishing takes eight minutes."],
+		},
+		resumed,
+	);
+	expect(
+		(
+			await restricted(
+				`/books/user-book/${upload.id}/sections/1/audio?rendition=${published.rendition}&build=${published.build}`,
+			)
+		).status,
+	).toBe(404);
+	await page.goto(`/book/user-book/${upload.id}`);
+	await page.getByText("Start Listening", { exact: true }).click();
+	await expect(page.getByRole("button", { name: "Pause", exact: true })).toBeVisible();
+});
 
 async function submit(page: Page, shared = false) {
 	const button = page.getByRole("button", {
@@ -40,7 +187,9 @@ async function submit(page: Page, shared = false) {
 	});
 	await expect(button).toBeDisabled();
 	await page
-		.getByRole("checkbox", { name: shared ? /distribution rights/i : /permission to process/i })
+		.getByRole("checkbox", {
+			name: shared ? /distribution rights/i : /permission to process/i,
+		})
 		.click();
 	const saved = page.waitForResponse(
 		(response) =>
@@ -98,7 +247,10 @@ for (const format of ["txt", "docx", "pdf"] as const) {
 		expect(claimed?.id).toBe(job.id);
 		const finished = await fetch(`${apiBase}/internal/generation-jobs/${job.id}/finish`, {
 			method: "POST",
-			headers: { Authorization: `Bearer ${pcToken}`, "Content-Type": "application/json" },
+			headers: {
+				Authorization: `Bearer ${pcToken}`,
+				"Content-Type": "application/json",
+			},
 			body: JSON.stringify({
 				lease_token: claimed?.lease_token,
 				success: false,
@@ -166,14 +318,18 @@ for (const shared of [false, true]) {
 		const publication = await harness.publish(edition, claimed);
 		const base = `/api/v1/books/user-book/${id}`;
 		const audio = `${base}/sections/1/audio?rendition=${publication.rendition}&build=${publication.build}`;
-		const other = await browser.newContext({ baseURL: new URL(page.url()).origin });
+		const other = await browser.newContext({
+			baseURL: new URL(page.url()).origin,
+		});
 		try {
 			const visitor = await other.newPage();
 			await visitor.goto("/api/v1/health");
 			const status = (url: string, range = false) =>
 				visitor.evaluate(
 					async ({ url, range }) => {
-						const response = await fetch(url, { headers: range ? { Range: "bytes=0-15" } : {} });
+						const response = await fetch(url, {
+							headers: range ? { Range: "bytes=0-15" } : {},
+						});
 						await response.arrayBuffer();
 						return response.status;
 					},
@@ -183,7 +339,14 @@ for (const shared of [false, true]) {
 				if (signed) {
 					const [name, value] = (await harness.signIn()).cookie.split("=");
 					await other.addCookies([
-						{ name, value, domain: "127.0.0.1", path: "/", secure: true, httpOnly: true },
+						{
+							name,
+							value,
+							domain: "127.0.0.1",
+							path: "/",
+							secure: true,
+							httpOnly: true,
+						},
 					]);
 					expect(
 						await visitor.evaluate(

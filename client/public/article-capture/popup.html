@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+<head>
+	<meta charset="utf-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1">
+	<title>OpenShelf Article Capture</title>
+	<style>
+		body { width: 280px; margin: 16px; font: 14px/1.5 system-ui; color-scheme: light dark; }
+		h1 { font-size: 16px; }
+		button { min-height: 36px; font: inherit; }
+	</style>
+	<script src="popup.js" defer></script>
+</head>
+<body>
+	<h1>OpenShelf Article Capture</h1>
+	<p>Other apps may be able to read the clipboard. Paste the capture into My books → Import article.</p>
+	<p id="status" role="status">Reading the visible article…</p>
+	<button type="button" id="copy" disabled>Copy article capture</button>
+</body>
+</html>

@@ -32,6 +32,13 @@ expansion, quote attribution, adaptive performance direction, and
 character-voice switching. `voice_direction.json` stores only body chunks.
 The TTS stage prepends a narrator heading region before those chunks.
 
+Private article cleanup and table narration happen in the conversion
+subprocess before the reading EPUB enters the DAG. Optional offline decisions
+can classify uncertain blocks or select verified table narration. Account
+builds synthesize the pinned note as ordinary body text using the fixed
+narrator and WhisperX. They do not send article text to an LLM for casting,
+editing or performance direction.
+
 ## Cast Modes
 
 `CAST_MODE` controls whether character attribution changes synthesis voices:

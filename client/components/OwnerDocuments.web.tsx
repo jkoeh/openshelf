@@ -15,9 +15,12 @@ import {
 	fetchUpload,
 	fetchUserUploads,
 	retryGenerationJob,
+	uploadUserArticle,
 	uploadUserDocument,
 } from "../lib/api";
+import type { ArticleCapture } from "../lib/article-capture";
 import type { GenerationJob, OwnerUpload, UserUpload } from "../types";
+import { ImportArticle } from "./ImportArticle.web";
 import { ImportDocument, type ImportMetadata } from "./ImportDocument.web";
 import type { DocumentsPanel } from "./OwnerDocuments";
 
@@ -55,7 +58,7 @@ function generationText(job: GenerationJob | null) {
 function userError(reason: unknown, fallback: string) {
 	if (reason instanceof ApiError) {
 		if (reason.code === "QUEUE_FULL")
-			return "Your file is saved. The generation queue is full. Try queueing again when a slot opens.";
+			return "Your import is saved. The generation queue is full. Try queueing again when a slot opens.";
 		return reason.message || fallback;
 	}
 	return fallback;
@@ -97,7 +100,7 @@ function UploadCard({
 	initialError?: string;
 	creating?: boolean;
 }) {
-	const { session, checking, invalidateSession } = useOwner();
+	const { session, adminSession, checking, invalidateSession } = useOwner();
 	const { colors, theme } = useTheme();
 	const palette = discoveryColors(theme, colors);
 	const [job, setJob] = useState<GenerationJob | null>(null);
@@ -107,6 +110,8 @@ function UploadCard({
 	const [statusError, setStatusError] = useState("");
 	const busyRef = useRef(false);
 	const modern = "visibility" in upload ? upload : null;
+	const article = modern?.format === "article";
+	const canStart = !article || !!adminSession;
 	const readyToRead = readingReady || !!modern?.reading_ready;
 	const id = job?.id ?? upload.job_id;
 	const needsJob = !job || job.state === "queued" || job.state === "running";
@@ -149,7 +154,7 @@ function UploadCard({
 	}, [id, busy, checking, needsJob, needsReading, uploadId, invalidateSession]);
 
 	const apply = async (action: "create" | "cancel" | "retry") => {
-		if (!session || busyRef.current || checking) return;
+		if (!session || busyRef.current || checking || (action !== "cancel" && !canStart)) return;
 		busyRef.current = true;
 		setBusy(true);
 		setError("");
@@ -213,6 +218,7 @@ function UploadCard({
 					<Text style={{ color: palette.muted }}>
 						{modern?.visibility === "private" ? "Private" : "Public"} ·{" "}
 						{upload.language === "zh" ? "Mandarin" : "English"}
+						{article && " · Article"}
 					</Text>
 				</View>
 			</View>
@@ -232,8 +238,9 @@ function UploadCard({
 			)}
 			{invalid && (
 				<Text style={{ color: palette.muted }}>
-					Use a PDF with selectable text, an unencrypted DOCX or UTF-8 TXT. Run OCR on a scanned PDF
-					before importing it again.
+					{article
+						? "Review the article text and its tables, then import a corrected capture."
+						: "Use a PDF with selectable text, an unencrypted DOCX or UTF-8 TXT. Run OCR on a scanned PDF before importing it again."}
 				</Text>
 			)}
 			{stopped && job.can_retry === false && (
@@ -258,7 +265,7 @@ function UploadCard({
 				{modern && (readyToRead || available) && (
 					<Link
 						href={
-							available
+							available && !article
 								? `/read/user-book/${upload.id}`
 								: { pathname: "/source/[id]", params: { id: upload.id, upload: "1" } }
 						}
@@ -281,7 +288,7 @@ function UploadCard({
 						Download EPUB
 					</a>
 				)}
-				{!id && !available && !creating && (
+				{!id && !available && !creating && canStart && (
 					<LibraryAction
 						label={message ? "Try queueing again" : "Queue generation"}
 						run={() => void apply("create")}
@@ -295,7 +302,7 @@ function UploadCard({
 						disabled={busy}
 					/>
 				)}
-				{stopped && job.can_retry !== false && !invalid && (
+				{stopped && job.can_retry !== false && !invalid && canStart && (
 					<LibraryAction label="Retry generation" run={() => void apply("retry")} disabled={busy} />
 				)}
 			</View>
@@ -371,7 +378,7 @@ export default function OwnerDocuments({
 	mode: DocumentsPanel;
 	onChangePanel: (panel: DocumentsPanel) => void;
 }) {
-	const { session, user, checking, invalidateSession } = useOwner();
+	const { session, adminSession, user, checking, invalidateSession } = useOwner();
 	const { colors, theme } = useTheme();
 	const palette = discoveryColors(theme, colors);
 	const [uploads, setUploads] = useState<UserUpload[]>([]);
@@ -385,11 +392,13 @@ export default function OwnerDocuments({
 	const active = useRef(false);
 	const savingRef = useRef(false);
 	const pendingList = useRef<AbortController | null>(null);
+	const pendingArticle = useRef<AbortController | null>(null);
 
 	useEffect(() => {
 		active.current = true;
 		return () => {
 			active.current = false;
+			pendingArticle.current?.abort();
 		};
 	}, []);
 
@@ -431,13 +440,16 @@ export default function OwnerDocuments({
 		return () => pendingList.current?.abort();
 	}, [checking, load, mode]);
 
-	const save = async (metadata: ImportMetadata, bytes: Blob) => {
+	const saveImport = async (
+		saveBytes: () => Promise<UserUpload>,
+		noun: "article" | "document",
+	) => {
 		if (!session || savingRef.current || checking) return;
 		savingRef.current = true;
 		setSaving(true);
 		setSaveError("");
 		try {
-			const upload = await uploadUserDocument(session, metadata, bytes);
+			const upload = await saveBytes();
 			if (!active.current) return;
 			setUploads((current) => [upload, ...current.filter((row) => row.id !== upload.id)]);
 			setQueueing(upload.id);
@@ -453,7 +465,7 @@ export default function OwnerDocuments({
 				if (reason instanceof ApiError && reason.status === 401) invalidateSession();
 				setQueueErrors((current) => ({
 					...current,
-					[upload.id]: userError(reason, "Your file is saved. Try queueing generation again."),
+					[upload.id]: userError(reason, `Your ${noun} is saved. Try queueing generation again.`),
 				}));
 			} finally {
 				if (active.current) setQueueing(null);
@@ -461,11 +473,23 @@ export default function OwnerDocuments({
 		} catch (reason) {
 			if (!active.current) return;
 			if (reason instanceof ApiError && reason.status === 401) invalidateSession();
-			setSaveError(userError(reason, "Could not save the document. Try again."));
+			setSaveError(userError(reason, `Could not save the ${noun}. Try again.`));
 		} finally {
 			savingRef.current = false;
 			if (active.current) setSaving(false);
 		}
+	};
+
+	const saveDocument = async (metadata: ImportMetadata, bytes: Blob) => {
+		if (session) await saveImport(() => uploadUserDocument(session, metadata, bytes), "document");
+	};
+
+	const saveArticle = async (article: ArticleCapture) => {
+		if (!adminSession || savingRef.current || checking) return;
+		const controller = new AbortController();
+		pendingArticle.current = controller;
+		await saveImport(() => uploadUserArticle(adminSession, article, controller.signal), "article");
+		if (pendingArticle.current === controller) pendingArticle.current = null;
 	};
 
 	return (
@@ -486,12 +510,22 @@ export default function OwnerDocuments({
 				accessibilityRole="header"
 				style={{ color: palette.text, fontFamily: "Georgia", fontSize: 28, fontWeight: "700" }}
 			>
-				{mode === "import" ? "Import document" : "My books"}
+				{mode === "import" ? "Import document" : mode === "article" ? "Import article" : "My books"}
 			</Text>
 			{mode === "import" ? (
-				<ImportDocument save={save} busy={saving} error={saveError} />
+				<ImportDocument save={saveDocument} busy={saving} error={saveError} />
+			) : mode === "article" && adminSession ? (
+				<ImportArticle save={saveArticle} busy={saving} error={saveError} />
 			) : (
 				<>
+					{adminSession && (
+						<View style={{ alignItems: "flex-start" }}>
+							<LibraryAction label="Import article" run={() => {
+								setSaveError("");
+								onChangePanel("article");
+							}} />
+						</View>
+					)}
 					{loading && (
 						<ActivityIndicator accessibilityLabel="Loading My books" color={palette.primary} />
 					)}

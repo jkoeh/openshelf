@@ -77,10 +77,10 @@ export async function startHarness() {
   }
 
   return {
-    async signIn() {
+    async signIn(admin = false) {
       // The Metro loopback proxy forwards to this Worker origin. No HTTP
       // route, test credential or identity bypass is added to the Worker.
-      return seedSession(proxy.env.JOB_DB, { origin: new URL(apiBase).origin });
+      return seedSession(proxy.env.JOB_DB, { origin: new URL(apiBase).origin, admin });
     },
     async uploadReading(job: ClaimedJob, epub: Uint8Array) {
       const response = await fetch(`${apiBase}/internal/uploads/${job.provenance.upload_id}/reading`, {
@@ -100,8 +100,8 @@ export async function startHarness() {
       });
       if (!response.ok) throw new Error(`Cache upload: ${response.status} ${await response.text()}`);
     },
-    async claim(mandarin = false, documents = false, user_documents = false): Promise<ClaimedJob | null> {
-      const response = await api("/internal/generation-jobs/claim", { mandarin, expressive: false, documents, user_documents }, pcToken) as { job: ClaimedJob | null };
+    async claim(mandarin = false, documents = false, user_documents = false, articles = false): Promise<ClaimedJob | null> {
+      const response = await api("/internal/generation-jobs/claim", { mandarin, expressive: false, documents, user_documents, articles }, pcToken) as { job: ClaimedJob | null };
       return response.job;
     },
     async fail(job: ClaimedJob) {

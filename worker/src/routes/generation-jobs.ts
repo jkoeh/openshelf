@@ -7,7 +7,7 @@ import { adminCredentialStatus } from "../utils/google-admin";
 import { createOpenAPIApp } from "../utils/openapi-app";
 import { r2Key } from "../utils/r2-keys";
 import { SourceIdSchema, sourceTitleSlug } from "../utils/source-editions";
-import { syncPublishedBook } from "../utils/published-catalog";
+import { preparePublishedBook, syncPublishedBook } from "../utils/published-catalog";
 import { sessionUser } from "../utils/session";
 
 const Id = z.object({
@@ -60,6 +60,7 @@ const Claim = z.object({
 	mandarin: z.boolean().default(false),
 	documents: z.boolean().default(false),
 	user_documents: z.boolean().default(false),
+	articles: z.boolean().default(false),
 });
 const Lease = z.object({ lease_token: z.string().uuid() });
 const Progress = Lease.extend({
@@ -91,8 +92,14 @@ const ClaimJob = Job.extend({
 });
 const ClaimResponse = z.object({ job: ClaimJob.nullable() });
 const Ok = z.object({ ok: z.literal(true) });
-const error = { description: "Error", content: { "application/json": { schema: ErrorSchema } } };
-const jobResponse = { description: "Job", content: { "application/json": { schema: Job } } };
+const error = {
+	description: "Error",
+	content: { "application/json": { schema: ErrorSchema } },
+};
+const jobResponse = {
+	description: "Job",
+	content: { "application/json": { schema: Job } },
+};
 const create = createRoute({
 	method: "post",
 	path: "/",
@@ -115,7 +122,14 @@ const status = createRoute({
 	tags: ["generation"],
 	summary: "Read generation job status",
 	request: { params: Id },
-	responses: { 200: jobResponse, 400: error, 401: error, 404: error, 429: error, 503: error },
+	responses: {
+		200: jobResponse,
+		400: error,
+		401: error,
+		404: error,
+		429: error,
+		503: error,
+	},
 });
 const cancel = createRoute({
 	method: "post",
@@ -169,9 +183,15 @@ const setPriority = createRoute({
 	path: "/:id/priority",
 	tags: ["generation-owner"],
 	summary: "Set queued job priority",
-	request: { params: Id, body: { content: { "application/json": { schema: Priority } } } },
+	request: {
+		params: Id,
+		body: { content: { "application/json": { schema: Priority } } },
+	},
 	responses: {
-		200: { description: "Updated job", content: { "application/json": { schema: ManagedJob } } },
+		200: {
+			description: "Updated job",
+			content: { "application/json": { schema: ManagedJob } },
+		},
 		400: error,
 		401: error,
 		404: error,
@@ -201,9 +221,36 @@ const heartbeat = createRoute({
 	path: "/:id/heartbeat",
 	tags: ["generation-internal"],
 	summary: "Renew PC lease",
-	request: { params: Id, body: { content: { "application/json": { schema: Lease } } } },
+	request: {
+		params: Id,
+		body: { content: { "application/json": { schema: Lease } } },
+	},
 	responses: {
-		200: { description: "Renewed", content: { "application/json": { schema: Ok } } },
+		200: {
+			description: "Renewed",
+			content: { "application/json": { schema: Ok } },
+		},
+		400: error,
+		401: error,
+		409: error,
+		429: error,
+		503: error,
+	},
+});
+const release = createRoute({
+	method: "post",
+	path: "/:id/release",
+	tags: ["generation-internal"],
+	summary: "Release PC lease for resumption",
+	request: {
+		params: Id,
+		body: { content: { "application/json": { schema: Lease } } },
+	},
+	responses: {
+		200: {
+			description: "Released",
+			content: { "application/json": { schema: Ok } },
+		},
 		400: error,
 		401: error,
 		409: error,
@@ -216,9 +263,15 @@ const progress = createRoute({
 	path: "/:id/progress",
 	tags: ["generation-internal"],
 	summary: "Report PC stage",
-	request: { params: Id, body: { content: { "application/json": { schema: Progress } } } },
+	request: {
+		params: Id,
+		body: { content: { "application/json": { schema: Progress } } },
+	},
 	responses: {
-		200: { description: "Updated", content: { "application/json": { schema: Ok } } },
+		200: {
+			description: "Updated",
+			content: { "application/json": { schema: Ok } },
+		},
 		400: error,
 		401: error,
 		409: error,
@@ -231,8 +284,18 @@ const finish = createRoute({
 	path: "/:id/finish",
 	tags: ["generation-internal"],
 	summary: "Verify and finish PC job",
-	request: { params: Id, body: { content: { "application/json": { schema: Finish } } } },
-	responses: { 200: jobResponse, 400: error, 401: error, 409: error, 429: error, 503: error },
+	request: {
+		params: Id,
+		body: { content: { "application/json": { schema: Finish } } },
+	},
+	responses: {
+		200: jobResponse,
+		400: error,
+		401: error,
+		409: error,
+		429: error,
+		503: error,
+	},
 });
 
 interface Row {
@@ -261,11 +324,15 @@ interface AccountUpload {
 	id: string;
 	user_id: string;
 	visibility: "private" | "public";
+	article_version: number | null;
 }
 const privateNoStore = { "Cache-Control": "private, no-store" };
+const GLOBAL_DAILY_STARTS = 300;
 const USER_DAILY_STARTS = 3;
 const jobNotFound = { error: { code: "NOT_FOUND", message: "Job not found" } };
-const sourceNotFound = { error: { code: "NOT_FOUND", message: "Source edition not indexed" } };
+const sourceNotFound = {
+	error: { code: "NOT_FOUND", message: "Source edition not indexed" },
+};
 const isDocument = (sourceId: string) => sourceId.startsWith("ownerupload:");
 const canRetry = (row: Row) => ["failed", "canceled"].includes(row.state) && row.attempts < 3;
 function publicJob(row: Row, accountUpload = false): z.infer<typeof Job> {
@@ -306,7 +373,12 @@ function managedJob(row: ManagedRow): z.infer<typeof ManagedJob> {
 	return {
 		...publicJob(row),
 		...(row.account_upload
-			? { source_id: "user-document", author_slug: null, title_slug: null, error_code: null }
+			? {
+					source_id: "user-document",
+					author_slug: null,
+					title_slug: null,
+					error_code: null,
+				}
 			: {}),
 		title: row.account_upload ? "User document" : row.title,
 		author: row.account_upload ? "Private" : row.author,
@@ -330,14 +402,25 @@ async function getAccountUpload(db: D1Database, sourceId: string) {
 	return isDocument(sourceId)
 		? db
 				.prepare(
-					"SELECT id,user_id,visibility FROM owner_uploads WHERE source_id=? AND user_id IS NOT NULL",
+					`SELECT u.id,u.user_id,u.visibility,json_extract(b.provenance,'$.article_version') AS article_version
+					FROM owner_uploads u JOIN source_books b ON b.source_id=u.source_id
+					WHERE u.source_id=? AND u.user_id IS NOT NULL`,
 				)
 				.bind(sourceId)
 				.first<AccountUpload>()
 		: null;
 }
-async function isUploadCreator(request: Request, env: Env, upload: AccountUpload) {
-	return (await sessionUser(request, env))?.id === upload.user_id;
+async function isUploadCreator(
+	request: Request,
+	env: Env,
+	upload: AccountUpload,
+	generating = false,
+) {
+	const user = await sessionUser(request, env);
+	if (!user || user.id !== upload.user_id) return false;
+	if (generating && upload.article_version !== null)
+		return user.admin && upload.article_version === 1 && upload.visibility === "private";
+	return true;
 }
 async function getManaged(db: D1Database, id: string) {
 	return db
@@ -368,7 +451,7 @@ const reservation = (
 ) =>
 	db
 		.prepare(`INSERT INTO generation_starts(id,day,created_at,user_id)
-	SELECT ?,?,?,? WHERE (SELECT COUNT(*) FROM generation_starts WHERE day=?) < 300
+	SELECT ?,?,?,? WHERE (SELECT COUNT(*) FROM generation_starts WHERE day=?) < ${GLOBAL_DAILY_STARTS}
 	AND (? IS NULL OR (SELECT COUNT(*) FROM generation_starts WHERE user_id=? AND day=?) < ${USER_DAILY_STARTS})
 	AND ${condition}`)
 		.bind(
@@ -462,7 +545,12 @@ async function verifyPublished(
 const owner = createOpenAPIApp<{ Bindings: Env }>();
 owner.openapi(create, async (c) => {
 	if (!ready(c.env))
-		return c.json({ error: { code: "UNAVAILABLE", message: "Generation is not configured" } }, 503);
+		return c.json(
+			{
+				error: { code: "UNAVAILABLE", message: "Generation is not configured" },
+			},
+			503,
+		);
 	const ip = c.req.header("CF-Connecting-IP") ?? "unknown";
 	if (!(await c.env.CREATE_RATE_LIMITER!.limit({ key: `create:${ip}` })).success)
 		return c.json({ error: { code: "RATE_LIMITED", message: "Try again later" } }, 429);
@@ -476,7 +564,7 @@ owner.openapi(create, async (c) => {
 	if (isDocument(source_id) && !source) return c.json(sourceNotFound, 404, privateNoStore);
 	const cache = upload ? privateNoStore : noStore;
 	if (upload) {
-		if (!(await isUploadCreator(c.req.raw, c.env, upload)))
+		if (!(await isUploadCreator(c.req.raw, c.env, upload, true)))
 			return c.json(sourceNotFound, 404, cache);
 		if (mode !== "standard" || regenerate)
 			return c.json(
@@ -552,13 +640,23 @@ owner.openapi(create, async (c) => {
 		return existing.mode === mode
 			? c.json(publicJob(existing, !!upload), 200, cache)
 			: c.json(
-					{ error: { code: "ACTIVE_JOB", message: "This edition already has an active job" } },
+					{
+						error: {
+							code: "ACTIVE_JOB",
+							message: "This edition already has an active job",
+						},
+					},
 					409,
 					cache,
 				);
 	if (source.author_slug && !regenerate)
 		return c.json(
-			{ error: { code: "ALREADY_AVAILABLE", message: "This edition is already available" } },
+			{
+				error: {
+					code: "ALREADY_AVAILABLE",
+					message: "This edition is already available",
+				},
+			},
 			409,
 			cache,
 		);
@@ -595,7 +693,12 @@ owner.openapi(create, async (c) => {
 	}
 	if (job.mode !== mode)
 		return c.json(
-			{ error: { code: "ACTIVE_JOB", message: "This edition already has an active job" } },
+			{
+				error: {
+					code: "ACTIVE_JOB",
+					message: "This edition already has an active job",
+				},
+			},
 			409,
 			cache,
 		);
@@ -603,7 +706,12 @@ owner.openapi(create, async (c) => {
 });
 owner.openapi(status, async (c) => {
 	if (!ready(c.env))
-		return c.json({ error: { code: "UNAVAILABLE", message: "Generation is not configured" } }, 503);
+		return c.json(
+			{
+				error: { code: "UNAVAILABLE", message: "Generation is not configured" },
+			},
+			503,
+		);
 	const ip = c.req.header("CF-Connecting-IP") ?? "unknown";
 	if (!(await c.env.SEARCH_RATE_LIMITER!.limit({ key: `job-status:${ip}` })).success)
 		return c.json({ error: { code: "RATE_LIMITED", message: "Try again later" } }, 429);
@@ -628,7 +736,12 @@ owner.openapi(status, async (c) => {
 });
 owner.openapi(cancel, async (c) => {
 	if (!ready(c.env))
-		return c.json({ error: { code: "UNAVAILABLE", message: "Generation is not configured" } }, 503);
+		return c.json(
+			{
+				error: { code: "UNAVAILABLE", message: "Generation is not configured" },
+			},
+			503,
+		);
 	const db = c.env.JOB_DB!,
 		id = c.req.valid("param").id;
 	const existing = await get(db, id);
@@ -651,7 +764,9 @@ owner.openapi(cancel, async (c) => {
 	if (existing.state === "canceled") return c.json(publicJob(existing, !!upload), 200, cache);
 	if (existing.state !== "queued" && existing.state !== "running")
 		return c.json(
-			{ error: { code: "NOT_CANCELABLE", message: "Job has already finished" } },
+			{
+				error: { code: "NOT_CANCELABLE", message: "Job has already finished" },
+			},
 			409,
 			cache,
 		);
@@ -664,20 +779,30 @@ owner.openapi(cancel, async (c) => {
 	return updated?.state === "canceled"
 		? c.json(publicJob(updated, !!upload), 200, cache)
 		: c.json(
-				{ error: { code: "NOT_CANCELABLE", message: "Job has already finished" } },
+				{
+					error: {
+						code: "NOT_CANCELABLE",
+						message: "Job has already finished",
+					},
+				},
 				409,
 				cache,
 			);
 });
 owner.openapi(retry, async (c) => {
 	if (!ready(c.env))
-		return c.json({ error: { code: "UNAVAILABLE", message: "Generation is not configured" } }, 503);
+		return c.json(
+			{
+				error: { code: "UNAVAILABLE", message: "Generation is not configured" },
+			},
+			503,
+		);
 	const db = c.env.JOB_DB!,
 		id = c.req.valid("param").id,
 		job = await get(db, id);
 	if (!job) return c.json(jobNotFound, 404, privateNoStore);
 	const upload = await getAccountUpload(db, job.source_id);
-	if (upload && !(await isUploadCreator(c.req.raw, c.env, upload)))
+	if (upload && !(await isUploadCreator(c.req.raw, c.env, upload, true)))
 		return c.json(jobNotFound, 404, privateNoStore);
 	const authStatus = upload ? 0 : await auth(c.req.raw, c.env);
 	if (authStatus)
@@ -734,13 +859,24 @@ owner.openapi(retry, async (c) => {
 	const updated = await get(db, id);
 	return updated?.state === "queued"
 		? c.json(publicJob(updated, !!upload), 200, cache)
-		: c.json({ error: { code: "LIMIT_REACHED", message: "Generation quota reached" } }, 429, cache);
+		: c.json(
+				{
+					error: { code: "LIMIT_REACHED", message: "Generation quota reached" },
+				},
+				429,
+				cache,
+			);
 });
 
 const management = createOpenAPIApp<{ Bindings: Env }>();
 management.openapi(listManaged, async (c) => {
 	if (!ready(c.env))
-		return c.json({ error: { code: "UNAVAILABLE", message: "Generation is not configured" } }, 503);
+		return c.json(
+			{
+				error: { code: "UNAVAILABLE", message: "Generation is not configured" },
+			},
+			503,
+		);
 	const authStatus = await auth(c.req.raw, c.env);
 	if (authStatus)
 		return c.json(
@@ -768,14 +904,22 @@ management.openapi(listManaged, async (c) => {
 			.all<ManagedRow>(),
 	]);
 	return c.json(
-		{ active: active.results.map(managedJob), recent: recent.results.map(managedJob) },
+		{
+			active: active.results.map(managedJob),
+			recent: recent.results.map(managedJob),
+		},
 		200,
 		noStore,
 	);
 });
 management.openapi(setPriority, async (c) => {
 	if (!ready(c.env))
-		return c.json({ error: { code: "UNAVAILABLE", message: "Generation is not configured" } }, 503);
+		return c.json(
+			{
+				error: { code: "UNAVAILABLE", message: "Generation is not configured" },
+			},
+			503,
+		);
 	const authStatus = await auth(c.req.raw, c.env);
 	if (authStatus)
 		return c.json(
@@ -793,7 +937,12 @@ management.openapi(setPriority, async (c) => {
 	if (!existing || existing.account_upload) return c.json(jobNotFound, 404, noStore);
 	if (existing.state !== "queued")
 		return c.json(
-			{ error: { code: "NOT_QUEUED", message: "Only queued jobs can be prioritized" } },
+			{
+				error: {
+					code: "NOT_QUEUED",
+					message: "Only queued jobs can be prioritized",
+				},
+			},
 			409,
 		);
 	const priority = c.req.valid("json").priority === "high" ? 1 : 0;
@@ -803,7 +952,12 @@ management.openapi(setPriority, async (c) => {
 		.run();
 	if (!result.meta.changes)
 		return c.json(
-			{ error: { code: "NOT_QUEUED", message: "Only queued jobs can be prioritized" } },
+			{
+				error: {
+					code: "NOT_QUEUED",
+					message: "Only queued jobs can be prioritized",
+				},
+			},
 			409,
 		);
 	return c.json(managedJob((await getManaged(db, id))!), 200, noStore);
@@ -812,7 +966,12 @@ management.openapi(setPriority, async (c) => {
 const internal = createOpenAPIApp<{ Bindings: Env }>();
 internal.openapi(claim, async (c) => {
 	if (!ready(c.env))
-		return c.json({ error: { code: "UNAVAILABLE", message: "Generation is not configured" } }, 503);
+		return c.json(
+			{
+				error: { code: "UNAVAILABLE", message: "Generation is not configured" },
+			},
+			503,
+		);
 	const authStatus = await auth(c.req.raw, c.env, true);
 	if (authStatus)
 		return c.json(
@@ -826,29 +985,43 @@ internal.openapi(claim, async (c) => {
 		);
 	const db = c.env.JOB_DB!,
 		timestamp = now();
-	const { expressive, mandarin, documents, user_documents, english, job_id } = c.req.valid("json");
+	const { expressive, mandarin, documents, user_documents, articles, english, job_id } =
+		c.req.valid("json");
 	await db
 		.prepare(`UPDATE generation_jobs SET state='failed',stage='failed',error_code='LEASE_EXHAUSTED',lease_token=NULL,lease_until=NULL,updated_at=?
-		WHERE state='running' AND lease_until<? AND attempts>=3`)
+		WHERE state='running' AND lease_until<=? AND attempts>=3`)
 		.bind(timestamp, timestamp)
 		.run();
 	const candidate = await db
 		.prepare(`SELECT j.id,j.state,u.user_id FROM generation_jobs j JOIN source_books b ON b.source_id=j.source_id
 		LEFT JOIN owner_uploads u ON u.source_id=j.source_id
-		WHERE (j.state='queued' OR (j.state='running' AND j.lease_until<? AND j.attempts<3))
+		WHERE (
+			(j.state='queued' AND (j.stage='resuming' OR j.attempts<3)) OR
+			(j.state='running' AND j.lease_until<=? AND j.attempts<3
+				AND (SELECT COUNT(*) FROM generation_starts WHERE day=?) < ${GLOBAL_DAILY_STARTS})
+		)
 		AND (j.mode='standard' OR ?=1) AND (b.language='en' OR ?=1)
 		AND (j.source_id NOT LIKE 'ownerupload:%' OR CASE WHEN u.user_id IS NULL THEN ? ELSE ? END = 1)
+		AND (u.user_id IS NULL OR json_extract(b.provenance,'$.article_version') IS NULL OR
+			(?=1 AND u.visibility='private' AND json_extract(b.provenance,'$.article_version')=1
+			 AND EXISTS(SELECT 1 FROM users WHERE id=u.user_id AND admin=1)))
 		AND (j.state='queued' OR u.user_id IS NULL OR
 			(SELECT COUNT(*) FROM generation_starts WHERE user_id=u.user_id AND day=?) < ${USER_DAILY_STARTS})
 		AND (j.mode='expressive' OR b.language<>'en' OR ?=1)
 		AND (? IS NULL OR j.id=?)
-		ORDER BY CASE WHEN j.state='queued' THEN 0 ELSE 1 END,j.priority DESC,j.created_at LIMIT 1`)
+		ORDER BY CASE
+			WHEN j.state='queued' AND j.stage='resuming' THEN 0
+			WHEN j.state='running' THEN 1
+			ELSE 2
+		END,j.priority DESC,j.created_at LIMIT 1`)
 		.bind(
 			timestamp,
+			timestamp.slice(0, 10),
 			expressive ? 1 : 0,
 			mandarin ? 1 : 0,
 			documents ? 1 : 0,
 			user_documents ? 1 : 0,
+			articles ? 1 : 0,
 			timestamp.slice(0, 10),
 			english ? 1 : 0,
 			job_id ?? null,
@@ -865,19 +1038,21 @@ internal.openapi(claim, async (c) => {
 				db,
 				start,
 				timestamp,
-				"EXISTS(SELECT 1 FROM generation_jobs WHERE id=? AND state='running' AND lease_until<? AND attempts<3)",
+				"EXISTS(SELECT 1 FROM generation_jobs WHERE id=? AND state='running' AND lease_until<=? AND attempts<3)",
 				[candidate.id, timestamp],
 				candidate.user_id,
 			),
 			db
 				.prepare(`UPDATE generation_jobs SET state='running',stage='download',attempts=attempts+1,start_id=?,lease_token=?,lease_until=?,updated_at=?
-			WHERE id=? AND state='running' AND lease_until<? AND attempts<3 AND EXISTS(SELECT 1 FROM generation_starts WHERE id=?)`)
+			WHERE id=? AND state='running' AND lease_until<=? AND attempts<3 AND EXISTS(SELECT 1 FROM generation_starts WHERE id=?)`)
 				.bind(start, lease, expiry, timestamp, candidate.id, timestamp, start),
 		]);
 	} else {
 		await db
-			.prepare(`UPDATE generation_jobs SET state='running',stage='download',attempts=attempts+1,lease_token=?,lease_until=?,updated_at=?
-			WHERE id=? AND state='queued' AND attempts<3`)
+			.prepare(`UPDATE generation_jobs SET state='running',stage='download',
+			attempts=attempts+CASE WHEN stage='resuming' THEN 0 ELSE 1 END,
+			lease_token=?,lease_until=?,updated_at=?
+			WHERE id=? AND state='queued' AND (stage='resuming' OR attempts<3)`)
 			.bind(lease, expiry, timestamp, candidate.id)
 			.run();
 	}
@@ -912,7 +1087,12 @@ internal.openapi(claim, async (c) => {
 });
 internal.openapi(heartbeat, async (c) => {
 	if (!ready(c.env))
-		return c.json({ error: { code: "UNAVAILABLE", message: "Generation is not configured" } }, 503);
+		return c.json(
+			{
+				error: { code: "UNAVAILABLE", message: "Generation is not configured" },
+			},
+			503,
+		);
 	const authStatus = await auth(c.req.raw, c.env, true);
 	if (authStatus)
 		return c.json(
@@ -940,9 +1120,43 @@ internal.openapi(heartbeat, async (c) => {
 		? c.json({ ok: true as const }, 200, noStore)
 		: c.json({ error: { code: "LEASE_LOST", message: "Lease expired" } }, 409);
 });
+internal.openapi(release, async (c) => {
+	if (!ready(c.env))
+		return c.json(
+			{
+				error: { code: "UNAVAILABLE", message: "Generation is not configured" },
+			},
+			503,
+		);
+	const authStatus = await auth(c.req.raw, c.env, true);
+	if (authStatus)
+		return c.json(
+			{
+				error: {
+					code: authStatus === 429 ? "RATE_LIMITED" : "UNAUTHORIZED",
+					message: "Invalid credential or too many attempts",
+				},
+			},
+			authStatus,
+		);
+	const timestamp = now();
+	const result = await c.env
+		.JOB_DB!.prepare(`UPDATE generation_jobs SET state='queued',stage='resuming',lease_token=NULL,lease_until=NULL,updated_at=?
+		WHERE id=? AND lease_token=? AND state='running' AND lease_until>?`)
+		.bind(timestamp, c.req.valid("param").id, c.req.valid("json").lease_token, timestamp)
+		.run();
+	return result.meta.changes
+		? c.json({ ok: true as const }, 200, noStore)
+		: c.json({ error: { code: "LEASE_LOST", message: "Lease expired" } }, 409);
+});
 internal.openapi(progress, async (c) => {
 	if (!ready(c.env))
-		return c.json({ error: { code: "UNAVAILABLE", message: "Generation is not configured" } }, 503);
+		return c.json(
+			{
+				error: { code: "UNAVAILABLE", message: "Generation is not configured" },
+			},
+			503,
+		);
 	const authStatus = await auth(c.req.raw, c.env, true);
 	if (authStatus)
 		return c.json(
@@ -967,7 +1181,12 @@ internal.openapi(progress, async (c) => {
 });
 internal.openapi(finish, async (c) => {
 	if (!ready(c.env))
-		return c.json({ error: { code: "UNAVAILABLE", message: "Generation is not configured" } }, 503);
+		return c.json(
+			{
+				error: { code: "UNAVAILABLE", message: "Generation is not configured" },
+			},
+			503,
+		);
 	const authStatus = await auth(c.req.raw, c.env, true);
 	if (authStatus)
 		return c.json(
@@ -983,23 +1202,24 @@ internal.openapi(finish, async (c) => {
 		id = c.req.valid("param").id,
 		body = c.req.valid("json");
 	const row = await get(db, id);
-	const current = await db
-		.prepare("SELECT lease_token,lease_until FROM generation_jobs WHERE id=?")
-		.bind(id)
-		.first<{ lease_token: string; lease_until: string }>();
-	if (
-		!row ||
-		row.state !== "running" ||
-		current?.lease_token !== body.lease_token ||
-		current.lease_until <= now()
-	)
+	const liveLease = () =>
+		db
+			.prepare(
+				"SELECT 1 FROM generation_jobs WHERE id=? AND lease_token=? AND state='running' AND lease_until>?",
+			)
+			.bind(id, body.lease_token, now())
+			.first();
+	if (!row || row.state !== "running" || !(await liveLease()))
 		return c.json({ error: { code: "LEASE_LOST", message: "Lease expired" } }, 409);
 	const upload = await getAccountUpload(db, row.source_id);
 	if (body.success && upload) {
 		if (body.author_slug !== "user-book" || body.title_slug !== upload.id)
 			return c.json(
 				{
-					error: { code: "WRONG_EDITION", message: "Published book does not match source edition" },
+					error: {
+						code: "WRONG_EDITION",
+						message: "Published book does not match source edition",
+					},
 				},
 				409,
 			);
@@ -1015,7 +1235,10 @@ internal.openapi(finish, async (c) => {
 		)
 			return c.json(
 				{
-					error: { code: "WRONG_EDITION", message: "Published book does not match source edition" },
+					error: {
+						code: "WRONG_EDITION",
+						message: "Published book does not match source edition",
+					},
 				},
 				409,
 			);
@@ -1027,25 +1250,35 @@ internal.openapi(finish, async (c) => {
 			!(await verifyPublished(c.env, row, body.author_slug, body.title_slug, !!upload)))
 	)
 		return c.json(
-			{ error: { code: "NOT_PUBLISHED", message: "Build is not fully published" } },
-			409,
-		);
-	const timestamp = now(),
-		state = body.success ? "completed" : "failed";
-	if (
-		body.success &&
-		!upload &&
-		!(await syncPublishedBook(c.env, body.author_slug!, body.title_slug!))
-	)
-		return c.json(
 			{
-				error: { code: "NOT_PUBLISHED", message: "Book could not be added to the published index" },
+				error: {
+					code: "NOT_PUBLISHED",
+					message: "Build is not fully published",
+				},
 			},
 			409,
 		);
+	const publication =
+		body.success && !upload
+			? await preparePublishedBook(c.env, body.author_slug!, body.title_slug!, {
+					id,
+					token: body.lease_token,
+				})
+			: null;
+	const indexError = {
+		error: {
+			code: "NOT_PUBLISHED",
+			message: "Book could not be added to the published index",
+		},
+	};
+	if (body.success && !upload && !publication) return c.json(indexError, 409);
+	const timestamp = publication?.timestamp ?? now();
+	const state = body.success ? "completed" : "failed";
+	// Each write in the batch depends on the preceding write succeeding.
 	const complete = db
 		.prepare(`UPDATE generation_jobs SET state=?,stage=?,author_slug=?,title_slug=?,error_code=?,lease_token=NULL,lease_until=NULL,updated_at=?
-		WHERE id=? AND state='running' AND lease_token=? AND lease_until>?`)
+		WHERE id=? AND state='running' AND lease_token=? AND lease_until>?
+		${publication ? "AND changes()>0" : ""}`)
 		.bind(
 			state,
 			state,
@@ -1057,26 +1290,21 @@ internal.openapi(finish, async (c) => {
 			body.lease_token,
 			timestamp,
 		);
-	const update =
-		body.success && upload
-			? (
-					await db.batch([
-						complete,
-						db
-							.prepare(`UPDATE source_books SET author_slug=?,title_slug=? WHERE source_id=? AND EXISTS (
-					SELECT 1 FROM generation_jobs WHERE id=? AND state='completed' AND updated_at=?
-				)`)
-							.bind(body.author_slug!, body.title_slug!, row.source_id, id, timestamp),
-					])
-				)[0]
-			: await complete.run();
-	if (!update.meta.changes)
+	const writes = publication ? [publication.statement, complete] : [complete];
+	if (body.success)
+		writes.push(
+			db
+				.prepare(
+					"UPDATE source_books SET author_slug=?,title_slug=? WHERE source_id=? AND changes()>0",
+				)
+				.bind(body.author_slug!, body.title_slug!, row.source_id),
+		);
+	const results = await db.batch(writes);
+	const update = results[publication ? 1 : 0];
+	if (!update.meta.changes) {
+		if (publication && (await liveLease())) return c.json(indexError, 409);
 		return c.json({ error: { code: "LEASE_LOST", message: "Lease expired" } }, 409);
-	if (body.success && !upload)
-		await db
-			.prepare("UPDATE source_books SET author_slug=?,title_slug=? WHERE source_id=?")
-			.bind(body.author_slug!, body.title_slug!, row.source_id)
-			.run();
+	}
 	if (body.success && upload?.visibility === "public") {
 		try {
 			if (!(await syncPublishedBook(c.env, body.author_slug!, body.title_slug!)))

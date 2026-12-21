@@ -2,6 +2,12 @@
 
 ## Account publication boundary
 
+The platform owner's browser session can submit a private web article.
+Articles use the text storage slot with versioned article provenance and an
+independent strict JSON route. Account job creation and retries check creator
+and admin role. Claims require an article-capable PC. See the
+[article design](../plans/web-article-to-epub.md).
+
 All account books use the reserved `user-book/{uuid}` route pair. Apply
 `middleware/book-access.ts` before the book handlers, including HEAD and
 audio ranges. Resolve the upload, source pointer, completed job, matching
@@ -209,6 +215,11 @@ the PC stops at its next rejected heartbeat. The owner can retry failed or
 canceled jobs with fewer than three attempts. Retry requeues the same job and
 build, clears its error, and reserves another daily start atomically with the
 queue transition; the 300-per-day and three-pending-job caps still apply.
+The PC can release a running job with its live lease after stopping its
+child. This marks the job queued for resumption with the same build,
+attempt and start reservation. A missing PC restarts its job after lease
+expiry, within the attempt and daily-start limits. See [PC lease release
+and recovery](docs/user-jobs.md#pc-lease-release-and-recovery).
 The monitor and publication verifier use the same mode and source language
 to select a catalog job's target rendition. Keep that selection private for
 account uploads, including in history and priority responses.
@@ -217,9 +228,10 @@ queue view: all active jobs (the queue cap bounds these) plus the 20 most recent
 terminal jobs, joined to source title/author. It receives priority, attempts,
 timestamps, and lease expiry, but never lease tokens, build IDs, EPUB URLs, or
 credentials. A running job with an expired lease is shown as stuck. Owner-only
-priority changes are allowed only while queued, with normal/high values; claim
-selects high-priority queued jobs before normal queued jobs, FIFO within each
-level. Running jobs are never preempted. The existing owner cancel route is
+priority changes are allowed only while queued, with normal/high values. Claim
+selects released jobs first, then eligible expired jobs, then other queued
+jobs, with high priority before normal and FIFO within each level. Live leases
+prevent preemption. The existing owner cancel route is
 the monitor's kill action; it revokes the lease and does not refund a start.
 The list is rate-limited before its D1 reads, and priority updates are bounded
 and authenticated before mutation.

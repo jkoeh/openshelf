@@ -2,12 +2,12 @@ import { FileText, Globe, Lock } from "lucide-react-native";
 import { type CSSProperties, type FormEvent, useState } from "react";
 import { discoveryColors } from "../constants/discovery";
 import { useTheme } from "../hooks/useTheme";
-import type { UserUpload } from "../types";
+import type { OwnerUpload, UserUpload } from "../types";
 
 export type ImportMetadata = Pick<
 	UserUpload,
-	"title" | "author" | "language" | "format" | "visibility"
->;
+	"title" | "author" | "language" | "visibility"
+> & Pick<OwnerUpload, "format">;
 const MAX_DOCUMENT_BYTES = 16 * 1024 * 1024;
 
 export function ImportDocument({

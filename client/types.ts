@@ -62,7 +62,8 @@ export interface OwnerUpload {
   job_id?: string | null;
 }
 
-export interface UserUpload extends OwnerUpload {
+export interface UserUpload extends Omit<OwnerUpload, "format"> {
+  format: OwnerUpload["format"] | "article";
   visibility: "private" | "public";
   reading_ready: boolean;
 }

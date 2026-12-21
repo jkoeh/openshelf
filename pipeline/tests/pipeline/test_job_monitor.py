@@ -7,7 +7,7 @@ import unittest
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from openshelf.pipeline import job_monitor as monitor
 
@@ -44,6 +44,10 @@ class MonitorTests(unittest.TestCase):
             state="running", lease_until="2026-10-05T11:59:59Z")).status(current),
             "Stuck · lease expired")
         self.assertEqual(monitor.age("2026-10-05T11:59:30Z", current), "30s")
+
+    def test_released_job_shows_waiting_to_resume(self):
+        released = monitor.MonitoredJob.from_api(job(stage="resuming", attempts=1))
+        self.assertEqual(released.status(), "Waiting to resume")
 
     def test_owner_api_reads_local_token_and_sends_fixed_bounded_routes(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -96,6 +100,17 @@ class MonitorTests(unittest.TestCase):
                                      cwd=lambda: str(root), pid=1234)
             with patch.object(monitor.psutil, "process_iter", return_value=[wrong, actual]):
                 self.assertIs(monitor.find_consumer(root), actual)
+
+    def test_find_consumer_prefers_venv_launcher_to_matching_python_child(self):
+        root = Path.cwd()
+        script = root / "pipeline" / "scripts" / "openshelf-pipeline.py"
+        args = ["python", str(script), "books", "consume-jobs", f"--api-base={monitor.API_BASE}"]
+        launcher = Mock(pid=100, info={"cmdline": args})
+        launcher.ppid.return_value = 50
+        python = Mock(pid=40, info={"cmdline": args})
+        python.ppid.return_value = launcher.pid
+        with patch.object(monitor.psutil, "process_iter", return_value=[python, launcher]):
+            self.assertIs(monitor.find_consumer(root), launcher)
 
     def test_start_consumer_passes_pc_secret_only_in_environment(self):
         with tempfile.TemporaryDirectory() as directory:

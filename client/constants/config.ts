@@ -1,3 +1,5 @@
+export const CANONICAL_WEB_ORIGIN = "https://openshelf.johannkoeh.io";
+
 export const API_BASE =
   process.env.EXPO_PUBLIC_API_BASE ??
   (process.env.EXPO_OS === "web" || typeof document !== "undefined"
@@ -19,6 +21,6 @@ export function productionPagesRedirect(href: string, base = API_BASE): string |
   const isAlias = url.hostname === "openshelf.pages.dev";
   const isDeployment = base === "/api/v1" && url.hostname.endsWith(".openshelf.pages.dev");
   if (!isAlias && !isDeployment) return null;
-  url.hostname = "openshelf.johannkoeh.io";
+  url.hostname = new URL(CANONICAL_WEB_ORIGIN).hostname;
   return url.href;
 }

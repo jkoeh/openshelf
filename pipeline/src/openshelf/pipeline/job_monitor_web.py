@@ -79,18 +79,30 @@ class DashboardServer(ThreadingHTTPServer):
         self.control_lock = threading.Lock()
         self.on_close = on_close
         self.on_start = on_start
+        self.on_pause = None
+        self.consumer_status = None
         super().__init__(("127.0.0.1", 0), Handler)
         self.origin = f"http://127.0.0.1:{self.server_port}"
 
     def snapshot(self):
-        active, recent = self.api.list_jobs()
-        process = monitor.find_consumer(self.root)
+        queue_error = None
+        try:
+            active, recent = self.api.list_jobs()
+        except monitor.MonitorError as exc:
+            if self.consumer_status is None:
+                raise
+            active, recent, queue_error = [], [], str(exc)
+        if self.consumer_status is not None:
+            consumer = self.consumer_status()
+        else:
+            process = monitor.find_consumer(self.root)
+            consumer = {"running": process is not None, "pid": process.pid if process else None}
         def row(job):
             return {**asdict(job), "status": job.status(), "age": monitor.age(job.created_at),
                     "heartbeat_age": monitor.age(job.updated_at),
-                    "progress": monitor.local_progress(self.root, job) if process else None}
+                    "progress": monitor.local_progress(self.root, job) if consumer["running"] else None}
         return {"active": [row(job) for job in active], "recent": [row(job) for job in recent],
-                "consumer": {"running": process is not None, "pid": process.pid if process else None},
+                "consumer": consumer, "queue_error": queue_error,
                 "log": redact(monitor.log_tail(self.root, lines=70), self.root),
                 "desktop": self.on_close is not None,
                 "refresh_seconds": monitor.REFRESH_SECONDS}
@@ -177,12 +189,14 @@ class Handler(BaseHTTPRequestHandler):
                     self.send(200, {"ok": True})
                     threading.Thread(target=self.server.on_close or self.server.shutdown, daemon=True).start()
                     return
-                if self.path == "/api/consumer/start" and not data:
+                if self.path in {"/api/consumer/start", "/api/consumer/resume"} and not data:
                     if self.server.on_start:
                         self.server.on_start()
                     else:
                         monitor.start_consumer(self.server.root)
-                elif self.path == "/api/consumer/stop" and not data:
+                elif self.path == "/api/consumer/pause" and not data and self.server.on_pause:
+                    self.server.on_pause()
+                elif self.path == "/api/consumer/stop" and not data and not self.server.on_pause:
                     stop_idle_consumer(self.server.api, self.server.root)
                 elif self.path == "/api/job" and set(data) == {"id", "action"}:
                     job_id, action = data["id"], data["action"]

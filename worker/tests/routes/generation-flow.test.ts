@@ -20,7 +20,7 @@ const bindings: Env = {
 	CREATE_RATE_LIMITER: createLimiter,
 	AUTH_RATE_LIMITER: limiter,
 };
-const request = (path: string, method = "GET", body?: unknown, token?: string) =>
+const request = (path: string, method = "GET", body?: unknown, token?: string, bucket?: R2Bucket) =>
 	app.request(
 		`${origin}/api/v1${path}`,
 		{
@@ -31,7 +31,7 @@ const request = (path: string, method = "GET", body?: unknown, token?: string) =
 			},
 			...(body ? { body: JSON.stringify(body) } : {}),
 		},
-		bindings,
+		bucket ? { ...bindings, R2_BUCKET: bucket } : bindings,
 	);
 const source = (id: number, title: string, author = "Lewis Carroll") => ({
 	source_id: `gutenberg:${id}`,
@@ -67,6 +67,29 @@ const create = async (id: number, token = ownerToken) =>
 	request("/generation-jobs", "POST", { source_id: `gutenberg:${id}` }, token);
 const claim = async (expressive = false, mandarin = false) =>
 	request("/internal/generation-jobs/claim", "POST", { expressive, mandarin }, pcToken);
+
+type ClaimedLease = { id: string; lease_token: string; build_id: string; attempts: number };
+const claimLease = async (jobId?: string) => {
+	const response = await request(
+		"/internal/generation-jobs/claim",
+		"POST",
+		{ job_id: jobId },
+		pcToken,
+	);
+	expect(response.status).toBe(200);
+	return (await response.json<{ job: ClaimedLease | null }>()).job;
+};
+const releaseLease = (job: ClaimedLease, token = pcToken) =>
+	request(
+		`/internal/generation-jobs/${job.id}/release`,
+		"POST",
+		{ lease_token: job.lease_token },
+		token,
+	);
+const expireLease = (id: string) =>
+	env.JOB_DB.prepare("UPDATE generation_jobs SET lease_until='2000-01-01' WHERE id=?")
+		.bind(id)
+		.run();
 
 beforeEach(async () => {
 	searchAllowed = true;
@@ -1146,6 +1169,120 @@ describe("source search and generation API", () => {
 		},
 	);
 
+	it("resumes repeated intentional pauses on the third attempt without another start", async () => {
+		await sync([source(11, "Alice")]);
+		const { id } = await (await create(11)).json<{ id: string }>();
+		const first = (await claimLease(id))!;
+		expect(first.attempts).toBe(1);
+		expect((await releaseLease(first, ownerToken)).status).toBe(401);
+		await expireLease(id);
+		expect((await releaseLease(first)).status).toBe(409);
+		const second = (await claimLease(id))!;
+		expect(second).toMatchObject({ attempts: 2, build_id: first.build_id });
+		await expireLease(id);
+		let active = (await claimLease(id))!;
+		expect(active).toMatchObject({ attempts: 3, build_id: first.build_id });
+		const readLease = () =>
+			env.JOB_DB.prepare(
+				"SELECT state,stage,attempts,start_id,lease_token,lease_until FROM generation_jobs WHERE id=?",
+			)
+				.bind(id)
+				.first();
+		const attempted = await readLease();
+		for (let pause = 0; pause < 4; pause++) {
+			const released = await releaseLease(active);
+			expect(released.status).toBe(200);
+			expect(released.headers.get("Cache-Control")).toBe("no-store");
+			expect(await released.json()).toEqual({ ok: true });
+			expect(await readLease()).toEqual({
+				state: "queued",
+				stage: "resuming",
+				attempts: 3,
+				start_id: attempted?.start_id,
+				lease_token: null,
+				lease_until: null,
+			});
+			expect((await releaseLease(active)).status).toBe(409);
+			const next = (await claimLease(id))!;
+			expect(next).toMatchObject({ id, attempts: 3, build_id: first.build_id });
+			expect(next.lease_token).not.toBe(active.lease_token);
+			for (const [action, params] of [
+				["release", {}],
+				["heartbeat", {}],
+				["finish", { success: true }],
+			] as const) {
+				const stale = await request(
+					`/internal/generation-jobs/${id}/${action}`,
+					"POST",
+					{ lease_token: active.lease_token, ...params },
+					pcToken,
+				);
+				expect(stale.status).toBe(409);
+				expect(await stale.json()).toMatchObject({ error: { code: "LEASE_LOST" } });
+			}
+			active = next;
+		}
+		expect(await env.JOB_DB.prepare("SELECT COUNT(*) FROM generation_starts").first("COUNT(*)"))
+			.toBe(3);
+		await expireLease(id);
+		expect(await claimLease(id)).toBeNull();
+		expect(await readLease()).toMatchObject({ state: "failed", lease_token: null });
+		expect((await releaseLease(active)).status).toBe(409);
+	});
+
+	it("prefers intentionally paused jobs, then expired leases, ahead of new work", async () => {
+		await sync([source(11, "Alice"), source(12, "Book Two"), source(13, "Book Three")]);
+		const expired = await (await create(11)).json<{ id: string }>();
+		const paused = await (await create(12)).json<{ id: string }>();
+		const queued = await (await create(13)).json<{ id: string }>();
+		const expiredLease = (await claimLease(expired.id))!;
+		const pausedLease = (await claimLease(paused.id))!;
+		await expireLease(expired.id);
+		expect((await releaseLease(pausedLease)).status).toBe(200);
+		expect(
+			(
+				await request(
+					`/admin/generation-jobs/${queued.id}/priority`,
+					"POST",
+					{ priority: "high" },
+					ownerToken,
+				)
+			).status,
+		).toBe(200);
+		expect(await claimLease(crypto.randomUUID())).toBeNull();
+		expect(await claimLease()).toMatchObject({ id: paused.id, attempts: 1 });
+		expect(await claimLease()).toMatchObject({
+			id: expired.id,
+			attempts: 2,
+			build_id: expiredLease.build_id,
+		});
+		expect(await claimLease()).toMatchObject({ id: queued.id, attempts: 1 });
+	});
+
+	it("skips quota-blocked expired leases and claims jobs with existing starts", async () => {
+		await sync([source(11, "Alice"), source(12, "Book Two"), source(13, "Book Three")]);
+		const expired = await (await create(11)).json<{ id: string }>();
+		const paused = await (await create(12)).json<{ id: string }>();
+		const queued = await (await create(13)).json<{ id: string }>();
+		expect(await claimLease(expired.id)).toMatchObject({ id: expired.id });
+		await expireLease(expired.id);
+		const pausedLease = (await claimLease(paused.id))!;
+		const day = new Date().toISOString().slice(0, 10);
+		await env.JOB_DB.batch(
+			Array.from({ length: 297 }, () =>
+				env.JOB_DB.prepare("INSERT INTO generation_starts(id,day,created_at) VALUES(?,?,?)")
+					.bind(crypto.randomUUID(), day, day),
+			),
+		);
+		expect((await releaseLease(pausedLease)).status).toBe(200);
+		expect(await claimLease(expired.id)).toBeNull();
+		expect(await claimLease(queued.id)).toMatchObject({ id: queued.id, attempts: 1 });
+		expect(await claimLease()).toMatchObject({ id: paused.id, attempts: 1 });
+		expect(await claimLease()).toBeNull();
+		expect(await env.JOB_DB.prepare("SELECT COUNT(*) FROM generation_starts").first("COUNT(*)"))
+			.toBe(300);
+	});
+
 	it("reclaims an expired lease once while preserving its build", async () => {
 		await sync([source(11, "Alice")]);
 		const made = await (await create(11)).json<{ id: string }>();
@@ -1172,10 +1309,7 @@ describe("source search and generation API", () => {
 	it("leases one job, rejects wrong lease, and verifies every R2 artifact before completion", async () => {
 		await sync([source(11, "Alice")]);
 		const made = await (await create(11)).json<{ id: string }>();
-		const claimed = await (await claim()).json<{
-			job: { id: string; lease_token: string; build_id: string } | null;
-		}>();
-		const job = claimed.job!;
+		const job = (await claimLease())!;
 		expect(job.id).toBe(made.id);
 		expect((await (await claim()).json<{ job: unknown }>()).job).toBeNull();
 		expect(
@@ -1239,17 +1373,41 @@ describe("source search and generation API", () => {
 			(await request(`/internal/generation-jobs/${job.id}/finish`, "POST", done, pcToken)).status,
 		).toBe(409);
 		await env.R2_BUCKET.put(`${prefix}/section-01.m4a`, "audio");
+		const finishPath = `/internal/generation-jobs/${job.id}/finish`;
+		const bucket = {
+			get: env.R2_BUCKET.get.bind(env.R2_BUCKET),
+			head: async (key: string) => {
+				if (key === "books/lewis-carroll/alice-g11/cover.jpg")
+					expect((await releaseLease(job)).status).toBe(200);
+				return env.R2_BUCKET.head(key);
+			},
+		} as R2Bucket;
+		const stale = await request(finishPath, "POST", done, pcToken, bucket);
+		expect(stale.status).toBe(409);
+		expect(await stale.json()).toMatchObject({ error: { code: "LEASE_LOST" } });
+		expect(
+			await env.JOB_DB.prepare(
+				"SELECT current_build FROM published_books WHERE author_slug=? AND title_slug=?",
+			).bind(done.author_slug, done.title_slug).first(),
+		).toBeNull();
+		expect(
+			await env.JOB_DB.prepare("SELECT author_slug,title_slug FROM source_books WHERE source_id=?")
+				.bind("gutenberg:11")
+				.first(),
+		).toEqual({ author_slug: null, title_slug: null });
+		const resumed = (await claimLease(job.id))!;
 		const finished = await request(
-			`/internal/generation-jobs/${job.id}/finish`,
+			finishPath,
 			"POST",
-			done,
+			{ ...done, lease_token: resumed.lease_token },
 			pcToken,
 		);
 		expect(finished.status).toBe(200);
 		expect((await finished.json<{ state: string }>()).state).toBe("completed");
 		expect((await request("/source-books?q=alice")).status).toBe(200);
+		expect((await releaseLease(resumed)).status).toBe(409);
 		expect(
-			(await request(`/internal/generation-jobs/${job.id}/finish`, "POST", done, pcToken)).status,
+			(await request(finishPath, "POST", done, pcToken)).status,
 		).toBe(409);
 	});
 

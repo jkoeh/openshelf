@@ -80,7 +80,7 @@ class MonitoredJob:
 
     def status(self, current: datetime | None = None) -> str:
         if self.state == "queued":
-            return "Pending"
+            return "Waiting to resume" if self.stage == "resuming" else "Pending"
         if self.state == "running":
             expiry = _time(self.lease_until)
             if expiry is None or expiry <= (current or datetime.now(timezone.utc)):
@@ -144,14 +144,28 @@ class QueueAPI:
 def find_consumer(root: Path = PROJECT_ROOT) -> psutil.Process | None:
     """Find the production consumer, including one started outside the window."""
     script = (root / "pipeline" / "scripts" / "openshelf-pipeline.py").resolve()
+    matches = {}
     for process in psutil.process_iter(["cmdline"]):
         try:
             args = process.info["cmdline"] or []
             lowered = [str(arg).lower() for arg in args]
-            if "consume-jobs" not in lowered or API_BASE.lower() not in lowered:
+            if not any(arg == f"--api-base={API_BASE.lower()}" or
+                       lowered[i:i + 2] == ["--api-base", API_BASE.lower()]
+                       for i, arg in enumerate(lowered)):
                 continue
             if any((Path(process.cwd(), arg) if not Path(arg).is_absolute() else Path(arg)).resolve() == script
-                   for arg in args if Path(arg).name.lower() == "openshelf-pipeline.py"):
+                   for i, arg in enumerate(args) if Path(arg).name.lower() == "openshelf-pipeline.py"
+                   and lowered[i + 1:i + 3] == ["books", "consume-jobs"]):
+                matches[process.pid] = process
+        except (psutil.AccessDenied, psutil.NoSuchProcess):
+            continue
+    if len(matches) <= 1:
+        return next(iter(matches.values()), None)
+    # The virtualenv launcher and Python child can have identical arguments.
+    # Adopt the launcher so both are owned regardless of PID scan order.
+    for process in matches.values():
+        try:
+            if process.ppid() not in matches and process.is_running():
                 return process
         except (psutil.AccessDenied, psutil.NoSuchProcess):
             continue

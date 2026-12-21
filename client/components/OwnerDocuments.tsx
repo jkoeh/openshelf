@@ -1,4 +1,4 @@
-export type DocumentsPanel = "library" | "import";
+export type DocumentsPanel = "library" | "import" | "article";
 
 export default function OwnerDocuments(_props: {
 	mode: DocumentsPanel;

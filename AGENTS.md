@@ -1,5 +1,9 @@
 # AGENTS.md
 
+Maintain shared project instructions here. The root `CLAUDE.md` imports this
+file. For component-specific guidance, read [pipeline/AGENTS.md](pipeline/AGENTS.md),
+[worker/CLAUDE.md](worker/CLAUDE.md) or [client/CLAUDE.md](client/CLAUDE.md).
+
 ## What This Project Is
 
 **OpenShelf** is an open source public domain audiobook platform. It imports validated English and Chinese editions from approved Gutenberg mirrors/bulk access, Standard Ebooks and Wikisource API snapshots, caches reading EPUBs independently of audio, converts them to AI-narrated audio through swappable TTS engines, aligns final audio with WhisperX word timestamps, and serves it globally via Cloudflare R2. `pipeline/docs/source-access.md` specifies identity, provenance, rights, caching and language support.
@@ -16,10 +20,13 @@ flowchart LR
         P2 --> P3[text_chunker<br/>body chunks only]
         P3 --> P3B[voice_director<br/>registry + speaker spans + engine-aware direction]
         P3B --> P4[TTSEngine adapter<br/>Kokoro, Qwen3, F5-TTS, or Chatterbox]
-        P4 -->|heading + body WAV<br/>+ region word timestamps<br/>+ synthesis seam audit| P5[encode_to_aac<br/>m4a]
+        P4 -->|heading + body WAV| P5[encode_to_aac<br/>m4a]
+        P4 -->|audio + spoken text| PA[WhisperX word alignment<br/>heading and body regions]
         P3B --> P6A[character_registry.json<br/>voices + aliases]
         P3B --> P6B[voice_direction.json<br/>speaker + performance audit]
-        P4 --> P6[section_data.json<br/>heading + body chunks + words]
+        P2 -->|heading| P6[section_data.json<br/>heading + body chunks + words]
+        P3 -->|original body chunks| P6
+        PA -->|region word timestamps| P6
         P5 --> P7[rendition-manifest.json<br/>per-build section list]
         P2 --> P8[annotated EPUB<br/>+ cover]
         P9[new_build_id<br/>fresh random 16-hex per run] --> P5
@@ -43,7 +50,7 @@ flowchart LR
         R_CD[audio/{rendition}/builds/{build}/<br/>section_data.json]
         R_CAT[catalog.json<br/>publication audit + backfill artifact]
         R_SOURCE[source-epubs/{provider}/{source-hash}/book.epub<br/>validated reading cache + provenance/hash]
-        R_UPLOAD[owner-uploads/{uuid}/original.{format}<br/>restricted originals]
+        R_UPLOAD[owner-uploads/{uuid}/original.{format}<br/>restricted originals incl. article JSON as text]
         R_USER[user-books/{uuid}/<br/>reading.epub + book.epub + manifests<br/>audio/{rendition}/builds/{build}/...]
     end
 
@@ -76,9 +83,9 @@ flowchart LR
         W_SOURCE_EPUB[GET /source-books/:source_id/epub<br/>R2 reading copy independent of upstream/audio]
         W_ADMIN[GET /admin/me<br/>verify Google owner]
         W_AUTH[Google ID verification and D1 sessions]
-        W_UPLOAD[Creator uploads and reading copy<br/>leased PC original download]
+        W_UPLOAD[Creator uploads and reading copy<br/>owner-only private article JSON<br/>leased PC original download]
         W_ACCESS[Book access check<br/>completed public or creator only]
-        W_JOBS[Public standard audio requests/status<br/>Owner cancel/retry/regenerate/priority<br/>Owner queue and history with catalog rendition<br/>Owner OpenAI-directed Chatterbox requests<br/>PC claim/heartbeat/finish]
+        W_JOBS[Public standard audio requests/status<br/>Owner cancel/retry/regenerate/priority<br/>Owner queue and history with catalog rendition<br/>Owner OpenAI-directed Chatterbox requests<br/>PC claim/heartbeat/release/finish]
     end
 
     R_JOBS --> W_CAT
@@ -112,6 +119,7 @@ flowchart LR
         C_SOURCE[Source reader<br/>OPF spine text + animated owl stage progress<br/>Start Listening when published]
         C_ADMIN[Platform owner controls<br/>cancel/retry/regenerate<br/>request expressive audio]
         C_ACCOUNT[Google sign-in + My books<br/>private or public import]
+        C_ARTICLE[Rendered article or paste<br/>review text and tables · private only] --> C_ACCOUNT
         C2[Book detail<br/>fetchBook → manifest with renditions]
         C2B[Collapsed rendition picker<br/>engine -> voice -> upload time]
         C3[Reader page<br/>pin build at section load<br/>fetchSection rendition build → heading + body + words]
@@ -151,6 +159,7 @@ flowchart LR
         J1[Poll + lease job] --> J2[Cached exact EPUB or approved source access]
         J2 --> J2R[Verify source-specific public-domain rights + EPUB identity]
         J_DOC[PDF/DOCX/TXT extraction<br/>rights acknowledgement + ordered EPUB] --> J3
+        J_ARTICLE[Offline block validation and cleanup<br/>table grid + narration note] --> J_DOC
         J_DOC -->|account reading EPUB via Worker| R_USER
         J3 -->|account outputs only in isolated prefix| R_USER
         J2R --> J3[Standard: English Kokoro / Mandarin Qwen3 Serena<br/>Expressive: English OpenAI + Chatterbox<br/>language-aware WhisperX + R2]
@@ -160,6 +169,7 @@ flowchart LR
     J3 --> R_M4A
     J3 --> R_CD
     W_UPLOAD --> J_DOC
+    W_UPLOAD --> J_ARTICLE
 ```
 
 
@@ -168,6 +178,13 @@ Notes:
 
 ### Personal libraries
 
+- Only the signed-in platform owner can import a web article. Capture happens
+  on the device. The Worker accepts bounded, closed JSON blocks and never
+  follows the attribution URL. The PC verifies the private account, original
+  digest and article version, then converts offline before the normal EPUB
+  checks. Use the existing text storage slot with versioned provenance and
+  require article capability on claims. Keep articles out of public discovery.
+  See [the article design](plans/web-article-to-epub.md).
 - The existing Worker serves the web app's same-origin API, including Google
   sign-in and revocable D1 sessions. See `worker/docs/sessions.md`. Google
   proves identity. A unique Google subject maps to a local user. Never trust
@@ -207,6 +224,10 @@ Notes:
 
 ### Catalog and playback
 
+- Voice direction can adjust pacing, punctuation and delivery cues for synthesis.
+  Preserve the original body text and heading display text in the reader.
+  Align the resulting speech with WhisperX for every engine. Keep the
+  synthesis instructions in the build's audit artifacts.
 - The version-2 `section_data.json` produced in step P6 is the single source for
   heading display/spoken text, body chunk text, and word timestamps. Heading
   and body are separate alignment regions; there is no separate alignment
@@ -275,22 +296,25 @@ Notes:
   the last local save and the separate Worker heartbeat. Account uploads
   have queue status only. This view never changes or starts generation.
   Queued jobs have normal or high
-  priority; claim takes high-priority queued jobs first and preserves FIFO within
-  each level. Priority changes do not preempt a running job or bypass start and
+  priority. Resume intentionally released work first, then eligible expired
+  leases before new jobs, with priority and FIFO within a class. Priority
+  changes do not preempt a running job or bypass start and
   queue caps. Cancel uses the existing owner endpoint and revokes a running
   lease; the PC stops its child at the next heartbeat. The monitor loads owner
   and PC credentials only from ignored local files. Its browser dashboard binds
   only to 127.0.0.1 on a random port; every data/control request requires a random
   session token, exact Host validation, and same-origin checks. No CORS is enabled.
   Credentials never reach the browser. Failed/canceled jobs can be retried;
-  the consumer can be started or stopped while idle. The Windows Studio launcher
+  the local consumer can be paused and resumed. The Windows Studio launcher
   embeds the dashboard in a private WebView2 window, automatically starts or
   adopts the exact production consumer, and uses a Windows Job Object to own its
-  full process tree. Closing the window stops the HTTP server and all owned
-  consumer/synthesis processes, including on application crash. Interrupted jobs
-  remain leased until expiry, then can be reclaimed within the existing
-  three-attempt cap on next launch with the same
-  build's existing resume behavior. Repeated launches focus the existing window.
+  full process tree. Closing the window minimizes Studio to the system tray.
+  Pause or Quit requests a cooperative stop. Once synthesis has stopped, the
+  consumer releases its active lease. A successful release keeps the job,
+  build, attempt count and start reservation even on the third attempt.
+  Quit shuts down the server and owned processes. A crash or unsuccessful
+  release falls back to ordinary expiry and capped recovery. Repeated launches
+  restore the existing window.
   Authentication is supplied only to local API requests by the native host;
   users never need to save a URL or token. Static assets live beside
   job_monitor_web.py in pipeline/src/openshelf/pipeline/monitor/; desktop lifecycle
@@ -376,6 +400,9 @@ routing/publication, original text/order, real media playback, word seek/highlig
 section advance and isolation from later builds. A fixture producer supplies
 EPUB/AAC/alignment artifacts in place of the PC; this gate does not certify
 model quality or replace the pipeline's validation tests.
+The private article integration case also exercises the real offline Python
+converter using a synthetic capture, a leased local original and the same
+Python test dependencies as CI. Only the audio producer is simulated there.
 Playback controls expose accessible Play/Pause and previous/next section labels
 so browser checks operate the same controls as readers.
 
@@ -472,7 +499,7 @@ Documentation in this repo is treated as the **spec**, not a trailing descriptio
 
 1. **Identify the spec.** Locate every doc that describes the behavior you're about to change. The relevant files are:
   - `AGENTS.md` (this file — end-to-end flow, data contracts, cross-cutting rules)
-  - The component's `AGENTS.md` (`pipeline/`, `worker/`, `client/`)
+  - The relevant component guide linked at the top of this file
   - The relevant pipeline step doc under `pipeline/docs/step*.md`
   - The end-to-end mermaid flow above (if data shape, R2 layout, or routes change)
   - Inline interface blocks (dataclasses, route shapes, R2 key layout) inside those docs
@@ -482,7 +509,12 @@ Documentation in this repo is treated as the **spec**, not a trailing descriptio
 
 ### Worker contract is machine-generated
 
-The worker's request/response shapes are **not** described in prose. Each route is a Zod schema in `worker/src/routes/*.ts`; `@hono/zod-openapi` synthesizes `/api/v1/openapi.json` from those schemas at request time. To change a route's shape, edit the Zod schema — the type system, runtime validation, and the OpenAPI doc all update together. Treat `/api/v1/openapi.json` (and `/api/v1/docs`) as the worker's spec; this AGENTS.md and `worker/AGENTS.md` only describe **why** routes exist, not their wire shape. See `worker/docs/openapi.md` for the authoring pattern.
+Define each route's request and response shapes in its Zod schema in
+`worker/src/routes/*.ts`. The schema drives TypeScript inference, runtime
+validation and the OpenAPI spec generated by `@hono/zod-openapi` at request
+time. Consult `/api/v1/openapi.json` or `/api/v1/docs` for the wire contract.
+This guide and [worker/CLAUDE.md](worker/CLAUDE.md) explain why routes exist.
+See [worker/docs/openapi.md](worker/docs/openapi.md) for the authoring pattern.
 
 ### Out-of-sync detection — STOP and ask
 
@@ -493,6 +525,6 @@ A change is only complete when docs, code, and tests all describe the same syste
 ## Do NOT
 
 - Over-engineer — no abstractions until there are 2+ concrete uses
-- Create files outside the established structure without updating this doc or the component's AGENTS.md
+- Create files outside the established structure without updating this doc or the relevant component guide
 - Edit code before updating the spec docs above. If the docs are wrong or missing, fix the docs first.
 - Silently reconcile a docs/code mismatch — surface it and ask.

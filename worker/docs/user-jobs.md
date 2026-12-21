@@ -1,5 +1,13 @@
 # Account document generation
 
+Article submission, generation requests and retries require the platform
+owner's authenticated creator session. Losing the role does not remove
+creator access to saved material or cancel controls. Only consumers with
+both `articles` and `user_documents` capability may claim article jobs.
+Verify private status and the creator's active admin role at claim time.
+Versioned article provenance identifies these JSON originals stored in the
+existing text slot. Older consumers may still claim ordinary text.
+
 An account upload is a saved document with a creator and fixed visibility. The
 creator uses an OpenShelf session to queue, view, cancel and retry its job. The
 job stays scoped to the creator even when the completed book is public. The
@@ -19,8 +27,30 @@ alongside the existing 300 daily global starts. Queued work shares the global
 three-job limit. Cancellation does not refund either allowance. Legacy jobs
 consume only global starts.
 
+## PC lease release and recovery
+
+After stopping local work for an intentional pause, the PC can call
+`POST /api/v1/internal/generation-jobs/{id}/release` with its PC credential
+and a JSON body containing `lease_token`. A successful release returns
+`{ "ok": true }` and atomically changes the running job to `queued` with
+stage `resuming`. It clears the lease while keeping the job, build, attempt
+count and start reservation. An expired or replaced token or a job that has
+left the running state returns `409 LEASE_LOST`.
+
+Claim checks the processor's capabilities and optional target job ID. It
+selects eligible released jobs first, then eligible expired running jobs,
+then other queued jobs. Priority and FIFO apply within each group. A claim
+after intentional release issues a fresh lease for the same attempt, including
+attempt three, with the original start reservation. A claim after an expired
+lease increments the attempt and reserves a new daily start. Global and
+per-account quota checks skip expired jobs that cannot reserve a start so
+eligible queued work can proceed. A running job that expires on attempt
+three fails with `LEASE_EXHAUSTED`.
+
+## Account upload processing and publication
+
 Only PCs advertising `user_documents` can claim an account upload, including
-expired work. Legacy owner documents still require `documents`. The language
+released and expired work. Legacy owner documents still require `documents`. The language
 capabilities apply to both. The Studio queue can show account-job state,
 attempts and lease timing with redacted book information. Studio receives
 neither the language nor the target rendition for account uploads. The platform owner

@@ -19,3 +19,8 @@ def annotate_epub(epub_path: str, sections: list[Section]) -> bytes
 
 Items without parsed sections are unchanged. The returned EPUB bytes are the
 immutable `book.epub` uploaded to R2.
+
+In article EPUBs the table and its note wrapper have a fixed association via
+`aria-describedby`. The annotator assigns playback IDs only to content
+elements, including the individual note paragraphs. It retains the grid and
+the note wrapper so this association is independent of playback IDs.

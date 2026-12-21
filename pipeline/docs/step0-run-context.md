@@ -107,6 +107,15 @@ metadata contributes to the EPUB hash, and the UUID in `run.json` selects the
 isolated upload destination when the build is uploaded. Older build contexts
 have no upload UUID and retain their existing compatibility.
 
+Web article preprocessing runs before `run.json`. The converter pins the
+selected cleanup and table decisions, including deterministic fallbacks, by
+upload and capture digest before writing the EPUB. A retry validates and
+reuses those choices even if model availability changes. The cache for optional
+validated model answers also keys by task, prompt version, schema, model
+version, language, block IDs and ordered text or grid. Neither the cache nor
+the decision file is published or copied into build artifacts. The usual EPUB
+hash remains the immutable resume input.
+
 `engine_settings` is a JSON object, empty for existing adapters. Missing values
 in legacy contexts normalize to `{}`. Qwen contexts record the pinned settings
 from `engine.synthesis_settings`; any change fails resume. The artifact remains

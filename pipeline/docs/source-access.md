@@ -60,6 +60,38 @@ the EPUB as appropriate. Fixed local Kokoro or Qwen synthesis and WhisperX
 produce the normal section artifacts without an LLM client. Legacy catalog
 refresh does not run. Studio shows a generic operational entry for these jobs.
 
+## Private web articles
+
+Platform owners can submit a reviewed block capture through the signed-in
+account route. An article is an English or Mandarin plain-text JSON snapshot,
+with title, optional byline, HTTP(S) source attribution, UTC capture time and
+ordered prose, heading, caption, list and table blocks. The original and the
+private EPUB carry the attribution as text. The PC never fetches the URL or a
+resource named by the capture. Title, byline, source URL, text and model
+decisions stay out of logs and Studio. Articles use the account upload's UUID,
+require private processing permission and do not enter public indexes.
+The leased original at `owner-uploads/{uuid}/original.txt` is canonical JSON
+with provenance `format: article` and `article_version: 1`.
+
+The conversion subprocess independently checks the digest, language, identity,
+valid UTF-8, closed schema and duplicate keys. It enforces 1 MiB encoded size,
+200,000 UTF-16 units for all submitted string values, 1,000 blocks, 8,000 visible
+units per block, 100 items per list and 10 tables of up to 100 rows by 12
+columns. Headers and cells have individual bounds of 80 and 512 units. The
+optional decimal `linked_chars` on prose or lists contributes only a cleanup
+hint. It never licenses removing a linked citation, a heading or a paragraph by
+itself. Standalone boilerplate may be discarded. Ambiguous blocks are kept in
+the deterministic path.
+
+Each retained table stays visible as a grid followed by a spoken note in the
+same figure. The note announces the data row and column counts, reads columns
+starting with the row label, then reads every row in order with blanks and
+qualifiers intact. Only comparable units participate in numeric comparisons.
+The converter validates the note and the parsed body before the private early
+reading EPUB is sent to the Worker. Empty or unusable captures fail before TTS.
+The existing private rights statement, original digest in `dc:source`, account
+reader access checks and fixed local audio pipeline apply.
+
 ## Consumer runtime
 
 Operators may set `OPENSHELF_ENGLISH_PYTHON` to an isolated healthy Python >=3.12

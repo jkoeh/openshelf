@@ -11,6 +11,7 @@ import {
 	View,
 } from "react-native";
 import Header from "../../components/Header";
+import SourceArticleTable from "../../components/SourceArticleTable";
 import { useTheme } from "../../hooks/useTheme";
 import { useUploadedBookGate } from "../../hooks/useUploadedBookGate";
 import {
@@ -229,9 +230,17 @@ function SourceReaderView({
 	const language = uploaded ? upload?.language : params.language;
 	const bookTitle = uploaded ? upload?.title : params.title;
 	const bookAuthor = uploaded ? upload?.author : params.author;
-	const chinese = (sections[section]?.language ?? language)?.startsWith("zh");
+	const currentSection = sections[section];
+	const chinese = Boolean((currentSection?.language ?? language)?.startsWith("zh"));
+	const fontFamily = chinese
+		? Platform.OS === "web"
+			? '"Noto Serif CJK TC", "Noto Serif CJK SC", "Songti SC", SimSun, serif'
+			: undefined
+		: "Georgia";
 	const firstChapter = chinese
-		? (sections[section]?.paragraphs.findIndex((text) => CHINESE_CHAPTER.test(text.trim())) ?? -1)
+		? (currentSection?.blocks.findIndex(
+				(block) => typeof block === "string" && CHINESE_CHAPTER.test(block.trim()),
+			) ?? -1)
 		: -1;
 	return (
 		<View style={{ flex: 1, backgroundColor: colors.background }}>
@@ -348,7 +357,7 @@ function SourceReaderView({
 						<Text style={{ color: colors.primary }}>Retry loading text</Text>
 					</Pressable>
 				</View>
-			) : !sections.length ? (
+			) : !currentSection ? (
 				<ActivityIndicator
 					accessibilityLabel="Opening book text"
 					style={{ marginTop: 32 }}
@@ -381,10 +390,15 @@ function SourceReaderView({
 							<Text style={{ color: colors.primary }}>Jump to first chapter / 跳至正文</Text>
 						</Pressable>
 					)}
-					{sections[section].paragraphs.map((paragraph, index) => {
+					{currentSection.blocks.map((block, index) => {
+						if (typeof block !== "string") {
+							return (
+								<SourceArticleTable key={index} table={block} chinese={chinese} fontFamily={fontFamily} />
+							);
+						}
 						const heading =
 							index === 0 ||
-							(chinese && paragraph.length < 120 && CHINESE_CHAPTER.test(paragraph.trim()));
+							(chinese && block.length < 120 && CHINESE_CHAPTER.test(block.trim()));
 						return (
 							<Text
 								key={index}
@@ -399,18 +413,14 @@ function SourceReaderView({
 								}
 								style={{
 									color: colors.text,
-									fontFamily: chinese
-										? Platform.OS === "web"
-											? '"Noto Serif CJK TC", "Noto Serif CJK SC", "Songti SC", SimSun, serif'
-											: undefined
-										: "Georgia",
+									fontFamily,
 									fontSize: heading ? 25 : 19,
 									fontWeight: heading ? "600" : "400",
 									lineHeight: chinese ? 34 : 31,
 									marginBottom: 18,
 								}}
 							>
-								{paragraph}
+								{block}
 							</Text>
 						);
 					})}

@@ -144,6 +144,7 @@ a { color:var(--blue) }
   <nav aria-label="Design views">
    <button aria-pressed="true" data-view="wireframe">Wireframe</button>
    <button aria-pressed="false" data-view="library">Library</button>
+   <button aria-pressed="false" data-view="articleImport">Article import</button>
    <button aria-pressed="false" data-view="architecture">Architecture</button>
   </nav>
  </header>
@@ -248,6 +249,15 @@ a { color:var(--blue) }
    </article>
   </div>
   <p class="foot"><b>Preview controls</b> change the example in the wireframe. The visibility choice applies when importing a new document. This preview does not change an existing publication.</p>
+ </section>
+ <section id="articleImport" hidden>
+  <div class="lead"><h1>Import a web article</h1><p>Open <b>My books</b> and select <b>Import article</b> in the platform owner account.</p></div>
+  <div class="lane">
+   <div class="box"><h3>Paste the capture or selected text</h3><p>Run the bookmarklet or optional browser extension on the open article. Paste the copied blocks here. Other apps may be able to read the clipboard. You can also paste plain text and separate paragraphs with blank lines.</p></div>
+   <div class="box"><h3>Review capture</h3><p>Edit the title, byline, source URL, language, and ordered blocks. The capture time is shown in UTC. Review the table grid and correct cells directly. To add a table manually, choose tabs or pipes between cells and start with the header row.</p></div>
+   <div class="box"><h3><svg aria-hidden="true"><use href="#lock"/></svg> Private · Only you</h3><p>Confirm you have permission to process the article for personal use. <b>Save privately and narrate</b> saves first and requests standard audio generation. My books shows the reading EPUB with its tables when ready.</p></div>
+  </div>
+  <p class="foot">On mobile, share selected text to OpenShelf, then explicitly copy it into the signed-in web form. For a URL-only share, return to the article and copy its text.</p>
  </section>
  <section id="architecture" hidden>
   <div class="lead"><h1>Book access with the existing Worker</h1><p>Google verifies the account. The existing Cloudflare Worker enforces access using D1 and R2. No separate application server is needed.</p></div>

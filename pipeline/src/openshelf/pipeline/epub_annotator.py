@@ -59,6 +59,11 @@ def annotate_epub(epub_path: str, sections: list[Section]) -> bytes:
         item.set_content(str(soup).encode("utf-8"))
 
     _fix_toc_uids(book.toc)
+    # EbookLib retains the custom properties on read but omits their vocabulary.
+    from openshelf.pipeline.article import METADATA_PREFIX, METADATA_VOCABULARY, SOURCE_PROPERTY
+    if any(attrs.get("property") == SOURCE_PROPERTY
+           for _, attrs in book.get_metadata("OPF", "meta")):
+        book.add_prefix(METADATA_PREFIX, METADATA_VOCABULARY)
     buffer = io.BytesIO()
     epub.write_epub(buffer, book)
     return buffer.getvalue()
