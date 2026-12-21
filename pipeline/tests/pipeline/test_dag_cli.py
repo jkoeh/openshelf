@@ -849,6 +849,69 @@ class TestDagCliRegistry(unittest.TestCase):
 
 
 class TestDagCliRun(unittest.TestCase):
+    def test_account_document_uses_local_direction_and_uploads_only_in_isolated_namespace(self):
+        import hashlib
+        from pathlib import Path
+        from openshelf.pipeline.owner_documents import create_epub
+
+        upload_id = "11111111-1111-4111-8111-111111111111"
+        build_id = "2a4f9c1b3d8e7f60"
+        title = "Personal notes"
+        data = b"First paragraph.\n\nSecond paragraph."
+
+        def synthesize(_engine, _chunks, _wav, m4a, sync, _audits, _number, texts, **settings):
+            self.assertEqual(settings["narrator_voice"].id, "af_heart")
+            Path(m4a).write_bytes(b"AAC fixture")
+            Path(sync).write_text(json.dumps({"chunks": [{"index": index, "words": []} for index in range(len(texts))]}))
+            return types.SimpleNamespace(skipped_chunks=0), 1.0
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            epub = root / "download" / ".user-books" / upload_id / "book.epub"
+            create_epub(data, "txt", epub, source_id=f"ownerupload:{upload_id}", title=title,
+                        author="Writer", language="en", sha256=hashlib.sha256(data).hexdigest(), visibility="private")
+            output = root / "audio"
+            args = ["run", "--epub", str(epub), "--output", str(output), "--source", "local", "--engine", "kokoro",
+                    "--voice", "af_heart", "--cast-mode", "solo", "--performance-direction", "off", "--device", "cpu",
+                    "--build-id", build_id, "--user-upload-id", upload_id, "--upload"]
+            client = _no_prior_client()
+            console = io.StringIO()
+            with patch("openshelf.pipeline.llm.create_llm", side_effect=AssertionError("network direction prohibited")) as llm, \
+                    patch("openshelf.pipeline.dag.cli._load_or_copy_chapter_direction") as direction_cache, \
+                    patch("openshelf.pipeline.logging_utils.configure_pipeline_logging") as log, \
+                    patch("openshelf.pipeline.tts.load_pipeline"), \
+                    patch("openshelf.pipeline.tts.synthesize_chapter_to_files", side_effect=synthesize), \
+                    patch("openshelf.pipeline.r2.make_client", return_value=client), \
+                    contextlib.redirect_stdout(console):
+                status = main(args)
+            self.assertEqual(status, 0, console.getvalue())
+            self.assertNotIn(title, console.getvalue())
+            llm.assert_not_called()
+            direction_cache.assert_not_called()
+            log.assert_not_called()
+
+            book_dir = output / ".user-books" / upload_id
+            build_dir = book_dir / "audio" / "kokoro-af-heart" / "builds" / build_id
+            self.assertEqual(json.loads((build_dir / "run.json").read_text())["user_upload_id"], upload_id)
+            sections = json.loads((build_dir / "section_data.json").read_text())["sections"]
+            self.assertEqual("\n\n".join(chunk["text"] for section in sections for chunk in section["chunks"]),
+                             data.decode())
+            calls = client.upload_file.call_args_list
+            for call in calls:
+                self.assertTrue(call.args[2].startswith(f"user-books/{upload_id}/"))
+                self.assertEqual(call.kwargs["ExtraArgs"]["CacheControl"], "private, no-store")
+            self.assertEqual(calls[-1].args[2], f"user-books/{upload_id}/manifest.json")
+
+            with self.assertRaisesRegex(ValueError, "local account document runner"):
+                build_registry(str(book_dir / "book_parse.json"), str(build_dir))
+            with self.assertRaisesRegex(ValueError, "local account document runner"):
+                direct_chapter(str(build_dir), 2)
+
+            moved = output / "ordinary-book"
+            book_dir.rename(moved)
+            with self.assertRaisesRegex(ValueError, "isolated upload directory"):
+                upload_build(str(moved), "kokoro-af-heart", build_id, client=client)
+
     def test_run_book_dry_run_parses_and_skips_engine(self):
         from openshelf.pipeline.epub_parser import ContentElement, Section, SectionHeading
         from openshelf.pipeline.logging_utils import close_pipeline_logging

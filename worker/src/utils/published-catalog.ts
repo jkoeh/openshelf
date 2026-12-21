@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { R2_DEFAULT_RENDITION } from "../constants";
 import type { Env } from "../types";
-import { r2Key } from "./r2-keys";
+import { isUserBook, r2Key } from "./r2-keys";
 import { canonicalSearch } from "./source-search";
 
 const buildId = z.string().regex(/^[a-f0-9]{16}$/);
@@ -21,6 +21,21 @@ const renditionSchema = z.object({
 		.max(5000),
 });
 type WatchedObject = { key: string; etag: string | null };
+
+// Reuse the same policy for catalog reads, PC sync and recovery. The client
+// cannot promote an upload by supplying a manifest or a suggested slug.
+const publicUploads = `SELECT u.id,j.build_id FROM owner_uploads u
+	JOIN source_books s ON s.source_id=u.source_id
+	JOIN generation_jobs j ON j.source_id=u.source_id
+	WHERE u.user_id IS NOT NULL AND u.visibility='public'
+	AND j.state='completed' AND s.author_slug='user-book' AND s.title_slug=u.id
+	AND j.author_slug=s.author_slug AND j.title_slug=s.title_slug`;
+
+// D1 limits GLOB pattern size. Check the UUID shape and hex alphabet separately.
+export const catalogVisibility = `(b.author_slug<>'user-book'
+	OR b.title_slug NOT GLOB '????????-????-????-????-????????????'
+	OR length(replace(b.title_slug,'-',''))<>32 OR b.title_slug GLOB '*[^0-9a-f-]*'
+	OR EXISTS(SELECT 1 FROM (${publicUploads}) p WHERE p.id=b.title_slug AND p.build_id=b.current_build))`;
 class InvalidPublication extends Error {
 	constructor(
 		message: string,
@@ -34,9 +49,9 @@ const activePublication = `EXISTS(SELECT 1 FROM book_deletions WHERE author_slug
 	EXISTS(SELECT 1 FROM generation_jobs j JOIN source_books s ON s.source_id=j.source_id
 	WHERE s.author_slug=? AND s.title_slug=? AND j.state IN ('queued','running'))`;
 
-async function isActive(env: Env, author: string, title: string): Promise<boolean> {
-	return !!(await env
-		.JOB_DB!.prepare(`SELECT 1 WHERE ${activePublication}`)
+async function isActive(database: D1Database, author: string, title: string): Promise<boolean> {
+	return !!(await database
+		.prepare(`SELECT 1 WHERE ${activePublication}`)
 		.bind(author, title, author, title)
 		.first());
 }
@@ -84,13 +99,20 @@ async function readPublication(env: Env, author: string, title: string) {
 /** Derive public catalog metadata only from the current actual R2 publication. */
 export async function syncPublishedBook(env: Env, author: string, title: string): Promise<boolean> {
 	if (!env.JOB_DB) throw new Error("Catalog database is not configured");
+	const account = isUserBook(author, title);
+	const allowed = account
+		? await env.JOB_DB.prepare(`${publicUploads} AND u.id=?`)
+				.bind(title)
+				.first<{ build_id: string }>()
+		: null;
+	if (account && !allowed) return false;
 	if (
 		await env.JOB_DB.prepare("SELECT 1 FROM book_deletions WHERE author_slug=? AND title_slug=?")
 			.bind(author, title)
 			.first()
 	)
 		return false;
-	let publication;
+	let publication: Awaited<ReturnType<typeof readPublication>>;
 	try {
 		publication = await readPublication(env, author, title);
 	} catch (error) {
@@ -103,6 +125,7 @@ export async function syncPublishedBook(env: Env, author: string, title: string)
 		throw error;
 	}
 	const { book, rendition, build, manifest, hasCover } = publication;
+	if (allowed && (book.source !== "local" || allowed.build_id !== build)) return false;
 	const result = await env.JOB_DB.prepare(`INSERT INTO published_books
 		(author_slug,title_slug,author,title,source,rendition,current_build,total_duration_seconds,section_count,has_cover,title_search,author_search,updated_at,revision)
 		SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,? WHERE NOT EXISTS(SELECT 1 FROM book_deletions WHERE author_slug=? AND title_slug=?)
@@ -139,8 +162,21 @@ export interface PublicationCursor {
 
 /** Bounded reconciliation; known invalid objects are distinguished from storage failures. */
 export async function reconcilePublishedBooks(env: Env, after?: PublicationCursor) {
+	const database = env.JOB_DB;
+	if (!database) throw new Error("Catalog database is not configured");
+	// A Worker can stop between committing a completed job and indexing it.
+	// The PC's legacy books/ scan never sees these objects.
+	if (!after) {
+		const missing = await database
+			.prepare(`${publicUploads}
+			AND NOT EXISTS (SELECT 1 FROM published_books b
+				WHERE b.author_slug='user-book' AND b.title_slug=u.id)
+			ORDER BY j.updated_at LIMIT 5`)
+			.all<{ id: string }>();
+		for (const row of missing.results) await syncPublishedBook(env, "user-book", row.id);
+	}
 	const where = after ? "WHERE author_slug>? OR (author_slug=? AND title_slug>?)" : "";
-	const statement = env.JOB_DB!.prepare(
+	const statement = database.prepare(
 		`SELECT author_slug,title_slug,revision FROM published_books ${where} ORDER BY author_slug,title_slug LIMIT 10`,
 	);
 	const rows = await (after
@@ -150,11 +186,24 @@ export async function reconcilePublishedBooks(env: Env, after?: PublicationCurso
 	let removed = 0;
 	for (const row of rows.results) {
 		const { author_slug: author, title_slug: title } = row;
-		if (await isActive(env, author, title)) continue;
+		if (isUserBook(author, title)) {
+			// An erroneous index entry must never trigger private R2 reads or
+			// retire the creator's job during public catalog cleanup.
+			const result = await database
+				.prepare(`DELETE FROM published_books
+				WHERE author_slug=? AND title_slug=? AND revision=?
+				AND NOT EXISTS (${publicUploads} AND u.id=? AND j.build_id=published_books.current_build)`)
+				.bind(author, title, row.revision, title)
+				.run();
+			if (result.meta.changes) {
+				removed++;
+				continue;
+			}
+		}
+		if (await isActive(database, author, title)) continue;
 		try {
 			await readPublication(env, author, title);
 			await syncPublishedBook(env, author, title);
-			continue;
 		} catch (error) {
 			if (!(error instanceof InvalidPublication)) throw error;
 			let unchanged = true;
@@ -167,7 +216,6 @@ export async function reconcilePublishedBooks(env: Env, after?: PublicationCurso
 			if (!unchanged) continue;
 			const eligible = `EXISTS(SELECT 1 FROM published_books WHERE author_slug=? AND title_slug=? AND revision=? AND NOT (${activePublication}))`;
 			const values = [author, title, row.revision, author, title, author, title];
-			const database = env.JOB_DB!;
 			// One D1 transaction preserves source/job consistency and makes the same
 			// revision/active-work guard protect every destructive update.
 			const results = await database.batch([

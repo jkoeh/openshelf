@@ -450,6 +450,14 @@ The output remains `list[list[DirectedSegment]]`, aligned to the original body c
 
 ## LLM Clients
 
+Account-document jobs build a deterministic narrator-only registry and local
+solo direction artifacts. Every body chunk retains its original text and the
+chosen fixed voice. The DAG creates no LLM client, runs with performance
+direction off, and regenerates this deterministic direction instead of loading
+direction from prior builds.
+The ordinary LLM direction profiler rejects EPUBs in the account-document
+workspace.
+
 Production uses the provider selected by `LLM_PROVIDER`, loaded from `pipeline/.env` or the shell:
 
 - `LLM_PROVIDER=anthropic`: uses `AnthropicLLM` with `ANTHROPIC_API_KEY`; model comes from `ANTHROPIC_MODEL`, then `LLM_MODEL`, then the adapter default.

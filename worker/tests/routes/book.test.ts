@@ -83,7 +83,7 @@ describe("owner book management", () => {
 	});
 	async function job(state: string) {
 		const id = crypto.randomUUID();
-		await env.JOB_DB.prepare("INSERT INTO generation_starts VALUES (?,'2026-10-11','2026-10-11')").bind(id).run();
+		await env.JOB_DB.prepare("INSERT INTO generation_starts(id,day,created_at) VALUES (?,'2026-10-11','2026-10-11')").bind(id).run();
 		await env.JOB_DB.prepare(`INSERT INTO generation_jobs(id,source_id,build_id,start_id,state,stage,created_at,updated_at)
 			VALUES (?,'gutenberg:1342',?,?,?,?,'2026-10-11','2026-10-11')`).bind(id, BUILD, id, state, state).run();
 		return id;

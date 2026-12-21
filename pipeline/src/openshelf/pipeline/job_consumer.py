@@ -23,6 +23,8 @@ from openshelf.config import OPENAI_API_KEY, PROJECT_ROOT
 from openshelf.scrapers.http import sanitize
 from openshelf.pipeline.gutenberg_source import mirror_url, rights_url, source_number
 from openshelf.pipeline.language import normalize_language, unit_count
+from openshelf.pipeline.r2_keys import USER_BOOKS_DIRECTORY, validate_upload_id
+from openshelf.pipeline.run_context import validate_build_id
 
 MAX_EPUB_BYTES = 50 * 1024 * 1024
 MAX_CENTRAL_DIRECTORY_BYTES = 2 * 1024 * 1024
@@ -269,16 +271,33 @@ class JobAPI:
         self.base = base.rstrip("/")
         self.token = token
 
-    def download_owner_document(self, upload_id: str) -> bytes:
-        if not re.fullmatch(r"[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}", upload_id):
-            raise ValueError("invalid owner upload ID")
-        request = urllib.request.Request(self.base + "/internal/uploads/" + upload_id,
-            headers={"Authorization": f"Bearer {self.token}", "User-Agent": "OpenShelf/1.0 (+https://github.com/jkoeh/openshelf)"})
+    def download_owner_document(self, upload_id: str, *, lease_token: str | None = None) -> bytes:
+        headers = {"Authorization": f"Bearer {self.token}",
+                   "User-Agent": "OpenShelf/1.0 (+https://github.com/jkoeh/openshelf)"}
+        if lease_token is not None:
+            headers["X-Lease-Token"] = lease_token
+        request = urllib.request.Request(self.base + "/internal/uploads/" + validate_upload_id(upload_id),
+                                         headers=headers)
         with urllib.request.build_opener(NoRedirects()).open(request, timeout=45) as response:
             data = response.read(16 * 1024 * 1024 + 1)
         if len(data) > 16 * 1024 * 1024:
             raise ValueError("owner document exceeds limit")
         return data
+
+    def upload_document_reading(self, upload_id: str, path: Path, *, lease_token: str) -> None:
+        if path.stat().st_size > 32 * 1024 * 1024:
+            raise ValueError("document EPUB exceeds reader size limit")
+        request = urllib.request.Request(
+            self.base + "/internal/uploads/" + validate_upload_id(upload_id) + "/reading",
+            data=path.read_bytes(), method="PUT",
+            headers={"Authorization": f"Bearer {self.token}", "X-Lease-Token": lease_token,
+                     "Content-Type": "application/epub+zip",
+                     "User-Agent": "OpenShelf/1.0 (+https://github.com/jkoeh/openshelf)"},
+        )
+        with urllib.request.build_opener(NoRedirects()).open(request, timeout=90) as response:
+            result = json.load(response)
+        if not isinstance(result, dict) or result.get("reading_ready") is not True:
+            raise ValueError("reading EPUB was not marked ready")
 
     def post(self, path: str, payload: dict | None = None) -> dict:
         body = json.dumps(payload or {}).encode("utf-8")
@@ -398,26 +417,47 @@ def mandarin_runtime(device: str) -> str | None:
 def process_job(api: JobAPI, job: dict, *, download_root: Path, audio_root: Path, device: str,
                 mandarin_python: str | None = None, english_python: str | None = None) -> None:
     source_id = job["source_id"]
-    author_slug = sanitize(job["author"]) or "unknown"
-    from openshelf.pipeline.standard_ebooks_source import title_slug as edition_title_slug
-    title_slug = edition_title_slug(job["title"], source_id)
     owner_document = source_id.startswith("ownerupload:")
+    proof = job.get("provenance") or {}
+    user_document = "user_upload" in proof or "visibility" in proof
     source = "local" if owner_document else "standard-ebooks" if source_id.startswith("standardebooks:") else "wikisource" if source_id.startswith("wikisource:") else "gutenberg"
-    epub = download_root / source / author_slug / f"{title_slug}.epub"
     lease = job["lease_token"]
     route = f"/internal/generation-jobs/{job['id']}"
     try:
+        mode = job.get("mode", "standard")
+        visibility = None
+        if user_document:
+            upload_id = validate_upload_id(proof.get("upload_id"))
+            visibility = proof.get("visibility")
+            if (source_id != f"ownerupload:{upload_id}" or proof.get("user_upload") is not True
+                    or visibility not in {"private", "public"}
+                    or proof.get("rights_acknowledged") is not True
+                    or proof.get("public_publication_acknowledged") is not (visibility == "public")
+                    or mode != "standard"
+                    or validate_build_id(job["build_id"]) != job["build_id"]):
+                raise ValueError("invalid account document job")
+            author_slug, title_slug = "user-book", upload_id
+            local_directory = USER_BOOKS_DIRECTORY
+            epub = download_root / local_directory / upload_id / "book.epub"
+        else:
+            from openshelf.pipeline.standard_ebooks_source import title_slug as edition_title_slug
+            author_slug = sanitize(job["author"]) or "unknown"
+            title_slug = edition_title_slug(job["title"], source_id)
+            local_directory = author_slug
+            epub = download_root / source / author_slug / f"{title_slug}.epub"
         if owner_document:
-            proof = job.get("provenance", {})
-            if (proof.get("rights_acknowledged") is not True or proof.get("public_publication_acknowledged") is not True
+            if not user_document and (proof.get("rights_acknowledged") is not True or proof.get("public_publication_acknowledged") is not True
                     or proof.get("upload_id") != source_id.split(":")[1]):
                 raise ValueError("owner document lacks rights/publication acknowledgement")
             if not epub.exists():
-                prepare_owner_epub(api, job, epub)
+                if user_document:
+                    prepare_owner_epub(api, job, epub, visibility=visibility)
+                else:
+                    prepare_owner_epub(api, job, epub)
         cached_proof = job.get("epub_sha256")
         if not cached_proof and not owner_document:
             verify_public_domain(source_id)
-        if not epub.exists():
+        if not user_document and not epub.exists():
             cached = api.download_source_epub(source_id, epub) if hasattr(api, "download_source_epub") else False
             if not cached:
                 if source == "wikisource" or cached_proof:
@@ -426,8 +466,10 @@ def process_job(api: JobAPI, job: dict, *, download_root: Path, audio_root: Path
         validate_local_epub(epub)
         if owner_document:
             from openshelf.pipeline.owner_documents import validate_owner_epub
-            validate_owner_epub(epub, source_id, proof.get("sha256", ""),
-                                title=job["title"], author=job["author"], language=job.get("language", "en"))
+            owner_metadata = {"title": job["title"], "author": job["author"], "language": job.get("language", "en")}
+            if user_document:
+                owner_metadata["visibility"] = visibility
+            validate_owner_epub(epub, source_id, proof.get("sha256", ""), **owner_metadata)
         if cached_proof:
             if hashlib.sha256(epub.read_bytes()).hexdigest() != cached_proof:
                 raise ValueError("source cache hash does not match edition")
@@ -439,8 +481,10 @@ def process_job(api: JobAPI, job: dict, *, download_root: Path, audio_root: Path
         from openshelf.pipeline.epub_parser import read_book_metadata
         if normalize_language(read_book_metadata(str(epub)).get("language", "en")) != language:
             raise ValueError("EPUB language does not match indexed edition")
-        mode = job.get("mode", "standard")
         check_spoken_text(epub)
+        if user_document:
+            api.post(route + "/heartbeat", {"lease_token": lease})
+            api.upload_document_reading(upload_id, epub, lease_token=lease)
         if mode == "standard":
             if language not in {"en", "zh"}:
                 raise ValueError("unsupported book language")
@@ -458,7 +502,7 @@ def process_job(api: JobAPI, job: dict, *, download_root: Path, audio_root: Path
             engine, voice, rendition = "chatterbox", "chatterbox-af_heart", "chatterbox-af-heart"
         else:
             raise ValueError("unsupported generation mode")
-        build_dir = audio_root / author_slug / title_slug / "audio" / rendition / "builds" / job["build_id"]
+        build_dir = audio_root / local_directory / title_slug / "audio" / rendition / "builds" / job["build_id"]
         interpreter = mandarin_python if language == "zh" else english_python if mode == "standard" and english_python else sys.executable
         command = [interpreter, "-m", "openshelf.pipeline.cli", "books", "process", "--epub", str(epub),
                    "--output", str(audio_root), "--engine", engine, "--voice", voice,
@@ -470,6 +514,8 @@ def process_job(api: JobAPI, job: dict, *, download_root: Path, audio_root: Path
             command += ["--source", "local"]
         if mode == "expressive":
             command += ["--performance-direction", "batched"]
+        if user_document:
+            command += ["--user-upload-id", upload_id, "--cast-mode", "solo", "--performance-direction", "off"]
         if (build_dir / "run.json").exists():
             command.append("--resume")
         api.post(route + "/progress", {"lease_token": lease, "stage": "synthesis"})
@@ -482,7 +528,8 @@ def process_job(api: JobAPI, job: dict, *, download_root: Path, audio_root: Path
             env["LLM_PROVIDER"] = "openai"
         if language == "zh" and env.get("OPENSHELF_QWEN_CACHE"):
             env["HF_HOME"] = env["OPENSHELF_QWEN_CACHE"]
-        child = subprocess.Popen(command, env=env, cwd=PROJECT_ROOT)
+        child_output = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL} if user_document else {}
+        child = subprocess.Popen(command, env=env, cwd=PROJECT_ROOT, **child_output)
         last_renewal = time.monotonic()
         last_attempt = last_renewal
         try:
@@ -550,13 +597,16 @@ def terminate_child_tree(child) -> None:
     child.wait(timeout=20)
 
 
-def prepare_owner_epub(api: JobAPI, job: dict, epub: Path) -> None:
+def prepare_owner_epub(api: JobAPI, job: dict, epub: Path, *, visibility: str | None = None) -> None:
     """Extract in a bounded subprocess so parsers cannot stall the consumer lease."""
     from openshelf.pipeline.owner_documents import InvalidOwnerDocument
     proof = job["provenance"]
     route = f"/internal/generation-jobs/{job['id']}/heartbeat"
     api.post(route, {"lease_token": job["lease_token"]})
-    data = api.download_owner_document(proof["upload_id"])
+    if visibility is None:
+        data = api.download_owner_document(proof["upload_id"])
+    else:
+        data = api.download_owner_document(proof["upload_id"], lease_token=job["lease_token"])
     if hashlib.sha256(data).hexdigest() != proof.get("sha256"):
         raise InvalidOwnerDocument("uploaded document hash mismatch")
     epub.parent.mkdir(parents=True, exist_ok=True)
@@ -566,6 +616,8 @@ def prepare_owner_epub(api: JobAPI, job: dict, epub: Path) -> None:
     metadata = {"format": proof["format"], "source_id": job["source_id"], "title": job["title"],
                 "author": job["author"], "language": normalize_language(job.get("language", "en")),
                 "sha256": proof["sha256"]}
+    if visibility is not None:
+        metadata["visibility"] = visibility
     env = os.environ.copy()
     env["PYTHONPATH"] = str(PROJECT_ROOT / "pipeline" / "src") + os.pathsep + env.get("PYTHONPATH", "")
     try:
@@ -710,9 +762,11 @@ def main(argv=None) -> int:
                 print("Local source recovery finished; ordinary queue polling resumed", flush=True)
                 recovery_paused = False
             job = api.post("/internal/generation-jobs/claim", {
-                "expressive": bool(OPENAI_API_KEY), "mandarin": bool(mandarin_python), "documents": documents_ready, "english": english_ready})["job"]
+                "expressive": bool(OPENAI_API_KEY), "mandarin": bool(mandarin_python),
+                "documents": documents_ready, "user_documents": documents_ready, "english": english_ready})["job"]
             if job:
-                print(f"Processing {job['source_id']} ({job['id']})")
+                source_label = "account document" if (job.get("provenance") or {}).get("user_upload") else job["source_id"]
+                print(f"Processing {source_label} ({job['id']})", flush=True)
                 process_job(api, job, download_root=PROJECT_ROOT / "download" / "books",
                             audio_root=PROJECT_ROOT / "audio", device=args.device,
                             mandarin_python=mandarin_python, english_python=english_python)

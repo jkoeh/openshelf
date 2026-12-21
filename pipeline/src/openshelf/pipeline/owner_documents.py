@@ -119,8 +119,13 @@ def _pdf_sections(data):
     return sections
 
 
+_PUBLIC_RIGHTS = "Owner authorized public distribution; public-domain status not asserted."
+_PRIVATE_RIGHTS = "Uploader authorized processing for personal use."
+
+
 def create_epub(data: bytes, format: str, destination: Path, *, source_id: str,
-                title: str, author: str, language: str, sha256: str) -> None:
+                title: str, author: str, language: str, sha256: str,
+                visibility: str | None = None) -> None:
     if hashlib.sha256(data).hexdigest() != sha256:
         raise InvalidOwnerDocument("uploaded document hash mismatch")
     if not re.fullmatch(r"ownerupload:[a-f0-9-]{36}", source_id) or language not in {"en", "zh"}:
@@ -132,7 +137,7 @@ def create_epub(data: bytes, format: str, destination: Path, *, source_id: str,
     book.set_title(title)
     book.add_author(author)
     book.set_language(language)
-    book.add_metadata("DC", "rights", "Owner authorized public distribution; public-domain status not asserted.")
+    book.add_metadata("DC", "rights", _PRIVATE_RIGHTS if visibility == "private" else _PUBLIC_RIGHTS)
     book.add_metadata("DC", "source", "urn:sha256:" + sha256)
     pages = []
     for index, (heading, text) in enumerate(sections):
@@ -157,11 +162,14 @@ def create_epub(data: bytes, format: str, destination: Path, *, source_id: str,
             stable.writestr(info, original.read(entry.filename))
 
 
-def validate_owner_epub(path: Path, source_id: str, sha256: str, *, title: str, author: str, language: str) -> None:
+def validate_owner_epub(path: Path, source_id: str, sha256: str, *, title: str,
+                        author: str, language: str, visibility: str | None = None) -> None:
     from ebooklib import epub
     book = epub.read_epub(str(path))
     expected = {"identifier": "urn:openshelf:" + source_id, "source": "urn:sha256:" + sha256,
                 "title": title, "creator": author, "language": language}
+    if visibility is not None:
+        expected["rights"] = _PRIVATE_RIGHTS if visibility == "private" else _PUBLIC_RIGHTS
     for field, value in expected.items():
         if [entry[0] for entry in book.get_metadata("DC", field)] != [value]:
             raise InvalidOwnerDocument("owner EPUB identity does not match uploaded original")

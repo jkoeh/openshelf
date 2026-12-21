@@ -55,6 +55,14 @@ source EPUB objects. After owner acknowledgement and PC extraction, generated
 audio and annotated EPUBs use the normal public `books/...` layout with source
 `local`, a stable upload-specific title suffix, and the existing build contract.
 
+Account uploads use `user-books/{upload_id}/` for validated reading copies and
+finished artifacts in both visibility modes. The Worker receives the reading
+copy through the leased processor endpoint. The pipeline uses the same relative
+paths for annotated `book.epub`, cover, book manifest, and `audio/` builds under
+that prefix. The pipeline assigns `private, no-store` object metadata and
+skips `catalog.json` and the legacy publication sync. The Worker verifies the
+finished artifacts and decides accessibility and public listing at completion.
+
 ## `section_data.json`
 
 ```json

@@ -350,6 +350,16 @@ Direct `dag run --upload` accepts an explicit EPUB without the PC job
 consumer's automatic Gutenberg rights check. The operator verifies rights
 before publishing.
 
+The account-document consumer runs the full DAG with a validated upload UUID,
+fixed voice, solo cast, and performance direction off. Document inputs and
+outputs live in `.user-books/{uuid}/` under the respective local roots. This run
+bypasses LLM setup and direction caches, suppresses content-bearing diagnostics,
+and uploads only under `user-books/{uuid}/`. Build upload recognizes the protected
+local account directory and requires its matching isolated run context. The
+WhisperX scratch audio also stays in the account's UUID-scoped local output.
+The standalone `registry` and `direct` stages reject paths in that directory.
+Use the account-document runner for local direction and resume.
+
 By default, `run` reuses local per-section direction when possible. For each
 selected source prose section, before calling the direction LLM, it searches
 sibling local build directories for a `section-NN.voice_direction.json` from the same

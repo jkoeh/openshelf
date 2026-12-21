@@ -71,7 +71,10 @@ class MonitoredJob:
 
     @classmethod
     def from_api(cls, data: dict) -> MonitoredJob:
-        return cls(**{key: data[key] for key in cls.__dataclass_fields__})
+        fields = {key: data[key] for key in cls.__dataclass_fields__}
+        if fields["source_id"] == "user-document":
+            fields.update(title="Account document", author="Account upload", error_code=None)
+        return cls(**fields)
 
     def status(self, current: datetime | None = None) -> str:
         if self.state == "queued":

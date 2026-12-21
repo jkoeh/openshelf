@@ -1,5 +1,18 @@
 # Worker — CLAUDE.md
 
+## Account publication boundary
+
+All account books use the reserved `user-book/{uuid}` route pair. Apply
+`middleware/book-access.ts` before the book handlers, including HEAD and
+audio ranges. Resolve the upload, source pointer, completed job, matching
+build and visibility before serving content. The namespace has no legacy
+management or deletion. Keep `user-books/{uuid}/` isolated from `books/`
+and return private, no-store for the account routes. Public indexing and
+repair require a completed public upload. Catalog reads and counts check
+the same policy even when a stale row exists. The Worker handles the
+production app origin's API path. See the sessions, user-uploads and
+user-jobs guides under `docs/` for the respective lifecycles.
+
 ## What This Is
 
 Cloudflare Worker API that serves audiobook data from R2. Built with Hono and TypeScript. Routes are defined with `@hono/zod-openapi`, so request/response shapes, runtime validation, TypeScript types, and the OpenAPI 3.1 spec all derive from a single Zod schema per route.
@@ -27,6 +40,7 @@ src/
     params.ts           # SlugSchema, ChapterNumberStringSchema (shared path params)
   routes/               # one OpenAPIHono subapp per file; each defines route(s) via createRoute
     health.ts           # GET /api/v1/health
+    auth.ts             # Browser Google credential exchange and session lifecycle
     catalog.ts          # GET /api/v1/catalog — current D1 publications; authenticated R2 manifest sync
     book.ts             # GET /api/v1/books/:author/:title
     builds.ts           # GET /api/v1/books/:author/:title/builds — retained build selection metadata
@@ -34,7 +48,8 @@ src/
     audio.ts            # GET /api/v1/books/:author/:title/sections/:sequence/audio — m4a Range stream
     source-books.ts     # Source search, independent source EPUB download, internal source sync
     generation-jobs.ts  # Owner job control and PC lease protocol
-    owner-uploads.ts    # Owner document ingestion/list; PC-only original download
+    owner-uploads.ts    # Legacy owner ingestion; PC original download and reading upload
+    user-uploads.ts     # Account uploads, My books and owner reading EPUB
     admin.ts            # Google owner identity check for browser controls
     cover.ts            # GET /api/v1/books/:author/:title/cover
     epub.ts             # GET /api/v1/books/:author/:title/epub
@@ -49,6 +64,8 @@ src/
 
 docs/
   openapi.md            # How to add/modify routes — read before editing routes/
+  sessions.md           # Google identity and same-origin browser sessions
+  user-uploads.md       # Account ownership, import bounds and reading storage
 
 tests/
   routes/               # Vitest + @cloudflare/vitest-pool-workers tests
@@ -160,7 +177,8 @@ the partial `one_active_generation` index, then uses `latest_source_job` to
 find the newest created job without sorting job history. Both lookups run only
 for indexed, bounded token candidates. Owner authentication is
 required for retry, regeneration, and cancellation. Browser administration
-also accepts a Google Identity Services ID token after the Worker verifies its Google
+accepts an OpenShelf session for the verified Google owner. Legacy clients can
+also use a Google Identity Services ID token after the Worker verifies its Google
 signature, issuer, configured OAuth client audience, expiry, verified email,
 and exact `johnkoeh@gmail.com` address. An unconfigured Google client ID fails
 closed; the existing owner token remains valid for local CLI administration.

@@ -100,6 +100,12 @@ Resume validation compares immutable fields:
 - selected chapter set
 - pipeline version
 - engine settings (model/checkpoint/instruction/precision/generation settings for Qwen)
+- account upload UUID, when present
+
+Account jobs isolate local build/resume state by upload UUID. Their OPF rights
+metadata contributes to the EPUB hash, and the UUID in `run.json` selects the
+isolated upload destination when the build is uploaded. Older build contexts
+have no upload UUID and retain their existing compatibility.
 
 `engine_settings` is a JSON object, empty for existing adapters. Missing values
 in legacy contexts normalize to `{}`. Qwen contexts record the pinned settings

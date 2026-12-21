@@ -26,6 +26,7 @@ from openshelf.config import CAST_MODE, REGISTRY_OPENING_CHARS, TTS_LANGUAGE
 from openshelf.pipeline.engines import create_engine
 from openshelf.pipeline.epub_parser import parse_epub
 from openshelf.pipeline.llm import LLMClient, OpenAILLM, create_llm
+from openshelf.pipeline.r2_keys import is_user_book_path
 from openshelf.pipeline.text_chunker import chunk_text
 from openshelf.pipeline.voice_director import (
     AudioDirector,
@@ -291,6 +292,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--debug-validation", action="store_true",
                     help="Record raw attribution spans and validation errors in the artifact")
     args = ap.parse_args(argv)
+    if is_user_book_path(args.epub):
+        ap.error("account documents require the local account document runner")
 
     print(f"Parsing {args.epub} ...", flush=True)
     chapters = parse_epub(args.epub)

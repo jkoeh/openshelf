@@ -43,7 +43,8 @@ flowchart LR
         R_CD[audio/{rendition}/builds/{build}/<br/>section_data.json]
         R_CAT[catalog.json<br/>publication audit + backfill artifact]
         R_SOURCE[source-epubs/{provider}/{source-hash}/book.epub<br/>validated reading cache + provenance/hash]
-        R_UPLOAD[owner-uploads/{uuid}/original.{format}<br/>authenticated owner originals]
+        R_UPLOAD[owner-uploads/{uuid}/original.{format}<br/>restricted originals]
+        R_USER[user-books/{uuid}/<br/>reading.epub + book.epub + manifests<br/>audio/{rendition}/builds/{build}/...]
     end
 
     R_JOBS[(D1 source index + publication catalog + generation jobs)]
@@ -74,7 +75,9 @@ flowchart LR
         W_SEARCH[GET /source-books<br/>bounded search + cached Chinese browse]
         W_SOURCE_EPUB[GET /source-books/:source_id/epub<br/>R2 reading copy independent of upstream/audio]
         W_ADMIN[GET /admin/me<br/>verify Google owner]
-        W_UPLOAD[Owner document upload/list<br/>PC authenticated original download]
+        W_AUTH[Google ID verification and D1 sessions]
+        W_UPLOAD[Creator uploads and reading copy<br/>leased PC original download]
+        W_ACCESS[Book access check<br/>completed public or creator only]
         W_JOBS[Public standard audio requests/status<br/>Owner cancel/retry/regenerate/priority<br/>Owner bounded queue and recent history<br/>Owner OpenAI-directed Chatterbox requests<br/>PC claim/heartbeat/finish]
     end
 
@@ -93,6 +96,12 @@ flowchart LR
     R_JOBS --> W_SOURCE_EPUB
     R_SOURCE --> W_SOURCE_EPUB
     R_UPLOAD --> W_UPLOAD
+    R_JOBS <--> W_AUTH
+    R_JOBS <--> W_UPLOAD
+    R_USER --> W_ACCESS
+    W_AUTH --> W_ACCESS
+    R_JOBS --> W_ACCESS
+    W_ACCESS --> W_EPUB & W_BOOK & W_BUILDS & W_COVER & W_CH & W_AUDIO
     R_JOBS --> W_JOBS
     W_JOBS --> R_JOBS
 
@@ -101,7 +110,8 @@ flowchart LR
         C1[Catalog page<br/>fetchCatalog]
         C_SEARCH[Source search + generation status<br/>Read now: EPUB reader + audio job]
         C_SOURCE[Source reader<br/>OPF spine text + animated owl stage progress<br/>Start Listening when published]
-        C_ADMIN[Google owner sign-in<br/>cancel/retry/regenerate<br/>request expressive audio]
+        C_ADMIN[Platform owner controls<br/>cancel/retry/regenerate<br/>request expressive audio]
+        C_ACCOUNT[Google sign-in + My books<br/>private or public import]
         C2[Book detail<br/>fetchBook → manifest with renditions]
         C2B[Collapsed rendition picker<br/>engine -> voice -> upload time]
         C3[Reader page<br/>pin build at section load<br/>fetchSection rendition build → heading + body + words]
@@ -122,6 +132,8 @@ flowchart LR
     W_JOBS --> C_SOURCE
     C_SOURCE --> C3
     C_ADMIN --> W_ADMIN
+    C_ACCOUNT --> W_AUTH & W_UPLOAD & W_JOBS
+    C_ACCOUNT --> C_SOURCE & C2
     C_ADMIN --> W_UPLOAD
     C_ADMIN --> W_JOBS
     C_ADMIN --> W_MANAGE
@@ -137,7 +149,9 @@ flowchart LR
         J_IMPORT --> R_JOBS
         J1[Poll + lease job] --> J2[Cached exact EPUB or approved source access]
         J2 --> J2R[Verify source-specific public-domain rights + EPUB identity]
-        J_DOC[Owner PDF/DOCX/TXT extraction<br/>rights acknowledgement + ordered EPUB] --> J3
+        J_DOC[PDF/DOCX/TXT extraction<br/>rights acknowledgement + ordered EPUB] --> J3
+        J_DOC -->|account reading EPUB via Worker| R_USER
+        J3 -->|account outputs only in isolated prefix| R_USER
         J2R --> J3[Standard: English Kokoro / Mandarin Qwen3 Serena<br/>Expressive: English OpenAI + Chatterbox<br/>language-aware WhisperX + R2]
     end
     J1 <--> W_JOBS
@@ -150,6 +164,47 @@ flowchart LR
 
 
 Notes:
+
+### Personal libraries
+
+- The existing Worker serves the web app's same-origin API, including Google
+  sign-in and revocable D1 sessions. See `worker/docs/sessions.md`. Google
+  proves identity. A unique Google subject maps to a local user. Never trust
+  owner IDs, email or admin claims from the client. Keep the PC and CLI
+  credentials separate from browser access. No new server is required.
+- Signed-in web readers import text PDF, DOCX, UTF-8 TXT or pasted text in
+  My books. Each upload starts private and requires processing consent.
+  Public sharing requires explicit distribution consent. New uploads remain
+  bound to their creator and visibility through retries. Guests can discover,
+  read and hear completed public books. Only the creator sees their upload
+  history, early reading EPUB, job status and cancel/retry controls.
+- New account uploads use `ownerupload:{uuid}` and a non-null D1 user ID.
+  Legacy platform-owner rows remain distinct with null user ID and their
+  existing public outputs and admin history. New original reads require the
+  PC credential and current job lease. A capable outbound PC prepares a
+  private reading copy, then generates local standard narration. The PC and
+  storage operator are trusted with plaintext. Keep private metadata out of
+  logs, public indexes, catalog audits and the Studio queue display.
+- Reserve the author/title pair `user-book/{uuid}` for account books. For
+  both choices of visibility, map only this pair to `user-books/{uuid}/`,
+  with the normal relative publication keys and a separate `reading.epub`.
+  A completed matching job is required to read any finished asset. Check
+  creator or public visibility before R2 access on all book routes including
+  HEAD and Range, with the same 404 for absent and unauthorized books.
+  Use private, no-store on account book responses. Legacy immutable caching
+  remains unchanged. Legacy owner management and delete cannot target this
+  namespace. Public sync and reconciliation admit only completed public
+  uploads. Retry missing public catalog inserts during reconciliation.
+- The web client clears private material on sign-out and scopes local reader
+  state by account. See `plans/document-import.html` for the design,
+  `plans/user-library-client.md` and `plans/user-book-reader.md` for client
+  behavior, and the Worker route schemas for the actual API contract.
+  The local Metro proxy forwards only loopback API calls to the local Worker.
+  Browser integration tests seed isolated sessions and use real D1, R2,
+  authenticated media requests and a fixture producer. No deployed sign-in
+  secret or test-only login route is needed.
+
+### Catalog and playback
 
 - The version-2 `section_data.json` produced in step P6 is the single source for
   heading display/spoken text, body chunk text, and word timestamps. Heading
@@ -191,12 +246,12 @@ Notes:
   Identity Services ID token only after the Worker verifies its signature,
   issuer, audience, expiry, verified email, and exact `johnkoeh@gmail.com`
   address. The existing local owner token remains valid for CLI administration.
-  Browser tokens remain in memory and are never logged or persisted. The
-  web Owner controls modal offers Google sign-in, loading/retry/error feedback,
+  The current web app exchanges Google credentials for an HttpOnly session.
+  The account modal offers Google sign-in, loading/retry/error feedback,
   and sign-out; it closes after verified sign-in and enables owner job actions
   in search results. Its backdrop and close button keep mobile discovery readable.
   Both the deployed client build and Worker need the same public OAuth client ID.
-  Only the owner can cancel, retry, regenerate, or request the expressive mode. The
+  Only the platform owner manages catalog jobs and expressive mode. The
   300-start daily cap and three-job queue cap cover both modes.
   Cancellation is a terminal job state: queued
   work cannot be claimed, and a running consumer loses its lease on the next
@@ -319,7 +374,7 @@ so browser checks operate the same controls as readers.
 
 - Pipeline code requires Python 3.12 or newer. CI uses Python 3.12; the isolated
   Mandarin runtime also uses 3.12.
-- Owner-only document ingestion accepts text PDF, DOCX, UTF-8 TXT and pasted
+- Legacy owner-only ingestion accepts text PDF, DOCX, UTF-8 TXT and pasted
   text, with explicit rights/publication acknowledgement. Originals are private
   authenticated R2 objects; completed audio/annotated EPUBs are public. Hidden
   owner source rows never enter source discovery. See `pipeline/docs/source-access.md`

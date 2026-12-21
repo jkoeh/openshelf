@@ -56,6 +56,28 @@ class FakeChild:
 
 
 class ConsumerTests(unittest.TestCase):
+    def test_account_document_api_sends_lease_only_to_exact_upload_routes(self):
+        upload_id = "11111111-1111-4111-8111-111111111111"
+        api = consumer.JobAPI(FakeAPI.base, FakeAPI.token)
+        with tempfile.TemporaryDirectory() as folder, patch("urllib.request.build_opener") as make_opener:
+            epub = Path(folder) / "book.epub"
+            epub.write_bytes(b"validated reading EPUB")
+            opener = make_opener.return_value
+            opener.open.side_effect = [FakeResponse(b"original"), FakeResponse(b'{"reading_ready":true}'), FakeResponse(b"legacy")]
+            self.assertEqual(api.download_owner_document(upload_id, lease_token="lease"), b"original")
+            api.upload_document_reading(upload_id, epub, lease_token="lease")
+            self.assertEqual(api.download_owner_document(upload_id), b"legacy")
+            original, reading, legacy = [call.args[0] for call in opener.open.call_args_list]
+            self.assertEqual(original.full_url, f"{FakeAPI.base}/internal/uploads/{upload_id}")
+            self.assertEqual(reading.full_url, original.full_url + "/reading")
+            self.assertEqual((original.get_method(), reading.get_method()), ("GET", "PUT"))
+            self.assertEqual(reading.data, epub.read_bytes())
+            for request in (original, reading):
+                self.assertEqual(request.get_header("Authorization"), f"Bearer {FakeAPI.token}")
+                self.assertEqual(request.get_header("X-lease-token"), "lease")
+            self.assertIsNone(legacy.get_header("X-lease-token"))
+            self.assertIsInstance(make_opener.call_args.args[0], consumer.NoRedirects)
+
     def test_standard_ebooks_url_and_edition_isolation(self):
         from openshelf.pipeline import standard_ebooks_source as se
         source_id = "standardebooks:lewis-carroll/alice/john-tenniel"
@@ -267,7 +289,7 @@ class ConsumerTests(unittest.TestCase):
                     patch.object(consumer, "mandarin_runtime", return_value=None):
                 self.assertEqual(consumer.main(["--api-base", "https://example.com/api/v1", "--once"]), 0)
                 request = connect.return_value.posts[0]
-                self.assertEqual(request, ("/internal/generation-jobs/claim", {"expressive": expected, "mandarin": False, "documents": True, "english": True}))
+                self.assertEqual(request, ("/internal/generation-jobs/claim", {"expressive": expected, "mandarin": False, "documents": True, "user_documents": True, "english": True}))
                 self.assertNotIn(key or "unconfigured", str(request))
 
     def test_rejected_heartbeat_stops_pipeline_immediately(self):

@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import time
+from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Sequence
@@ -21,6 +22,7 @@ from openshelf.pipeline.epub_parser import (
     read_book_parse_artifact,
     write_book_parse_artifact,
 )
+from openshelf.pipeline.r2_keys import USER_BOOKS_DIRECTORY, book_prefix, is_user_book_path, validate_upload_id
 from openshelf.pipeline.text_chunker import (
     chunk_text,
     read_section_chunks_artifact,
@@ -745,6 +747,8 @@ def build_registry(
     """Build character_registry.json from book_parse.json without directing audio."""
     from openshelf.pipeline.voice_director import AudioDirector, BookContext
 
+    if is_user_book_path(book_parse_path) or is_user_book_path(build_dir):
+        raise ValueError("account documents require the local account document runner")
     book_parse = read_book_parse_artifact(book_parse_path)
     metadata = book_parse.get("metadata", {})
     title = metadata.get("title") or ""
@@ -802,6 +806,8 @@ def direct_chapter(
         voice_spec_from_dict,
     )
 
+    if is_user_book_path(build_dir):
+        raise ValueError("account documents require the local account document runner")
     if cast_mode != "solo":
         raise ValueError("direct repair supports solo cast mode only")
     if performance_direction_mode not in _PERFORMANCE_DIRECTION_CHOICES:
@@ -1174,6 +1180,21 @@ def upload_build(
     voice_direction_path = os.path.join(build_dir, "voice_direction.json")
     run_context_path = os.path.join(build_dir, "run.json")
     book_manifest_path = os.path.join(book_dir, "manifest.json")
+    user_upload_id = None
+    if os.path.exists(run_context_path):
+        try:
+            context = _read_json(run_context_path)
+        except ValueError:
+            context = None
+        if isinstance(context, dict):
+            user_upload_id = context.get("user_upload_id")
+    if author_slug == USER_BOOKS_DIRECTORY:
+        if validate_upload_id(user_upload_id) != title_slug:
+            raise ValueError("account document build context does not match its upload destination")
+        if force:
+            raise ValueError("account document builds cannot be overwritten")
+    elif user_upload_id is not None:
+        raise ValueError("account document build requires its isolated upload directory")
 
     for required in (section_data_path, rendition_manifest_path, book_manifest_path):
         if not os.path.exists(required):
@@ -1326,17 +1347,29 @@ def run_book(args) -> dict:
         raise FileNotFoundError(f"{epub_path} not found")
     if getattr(args, "resume", False) and not getattr(args, "build_id", None):
         raise ValueError("--resume requires --build-id")
+    user_upload_id = getattr(args, "user_upload_id", None)
+    input_path = Path(epub_path).resolve()
+    if user_upload_id is not None:
+        validate_upload_id(user_upload_id)
+        if (input_path.parent.parent.name != USER_BOOKS_DIRECTORY or input_path.parent.name != user_upload_id
+                or args.source != "local" or not args.voice or args.cast_mode != "solo"
+                or args.performance_direction != "off" or getattr(args, "chapters", None)
+                or getattr(args, "new_voice_direction", False) or getattr(args, "force", False)):
+            raise ValueError("invalid account document run configuration")
+    elif is_user_book_path(input_path):
+        raise ValueError("account document input requires the account document runner")
 
     build_id = (
         validate_build_id(args.build_id)
         if getattr(args, "build_id", None)
         else new_build_id()
     )
-    epub_stem = sanitize(os.path.splitext(os.path.basename(epub_path))[0])
-    log_path = configure_pipeline_logging(
-        f"dag-run-{epub_stem}-{build_id}", getattr(args, "log_dir", "logs")
-    )
-    print(f"Log file: {log_path}")
+    if user_upload_id is None:
+        epub_stem = sanitize(os.path.splitext(os.path.basename(epub_path))[0])
+        log_path = configure_pipeline_logging(
+            f"dag-run-{epub_stem}-{build_id}", getattr(args, "log_dir", "logs")
+        )
+        print(f"Log file: {log_path}")
     logger.info(
         "dag run started epub=%s source=%s engine=%s rendition=%s "
         "performance_direction=%s new_voice_direction=%s upload=%s dry_run=%s",
@@ -1369,8 +1402,16 @@ def run_book(args) -> dict:
     epub_parts = os.path.normpath(epub_path).split(os.sep)
     author_slug = sanitize(epub_parts[-2]) if len(epub_parts) >= 2 else "unknown"
     title_slug = sanitize(os.path.splitext(epub_parts[-1])[0])
+    local_directory = author_slug
+    if user_upload_id is not None:
+        author_slug, title_slug = "user-book", user_upload_id
+        local_directory = USER_BOOKS_DIRECTORY
+        expected_voice = ("qwen3", "qwen3-serena") if book_language == "zh" else ("kokoro", "af_heart")
+        if (args.engine, args.voice) != expected_voice:
+            raise ValueError("account document generation requires its standard local narrator")
     book_author = metadata.get("author") or author_slug
-    book_dir = os.path.join(args.output, author_slug, title_slug)
+    book_dir = os.path.join(args.output, local_directory, title_slug)
+    output_prefix = book_prefix(local_directory, title_slug)
 
     chunked_chapters = [{
         "number": 1,
@@ -1457,8 +1498,9 @@ def run_book(args) -> dict:
     _log_torch_device_diagnostics(selected_device)
 
     engine = create_engine(args.engine, device=selected_device, language=book_language)
-    aligner = create_aligner(engine, device=selected_device, language=book_language)
-    llm = create_llm()
+    aligner_options = {"scratch_dir": book_dir} if user_upload_id is not None else {}
+    aligner = create_aligner(engine, device=selected_device, language=book_language, **aligner_options)
+    llm = create_llm() if user_upload_id is None else None
     director = AudioDirector(
         engine,
         llm,
@@ -1473,16 +1515,17 @@ def run_book(args) -> dict:
         else None
     )
     opening_parts: list[str] = []
-    remaining = REGISTRY_OPENING_CHARS
-    for ch_data in chunked_chapters:
-        for chunk in ch_data["chunks"]:
+    if user_upload_id is None:
+        remaining = REGISTRY_OPENING_CHARS
+        for ch_data in chunked_chapters:
+            for chunk in ch_data["chunks"]:
+                if remaining <= 0:
+                    break
+                text = chunk.text[:remaining]
+                opening_parts.append(text)
+                remaining -= len(text)
             if remaining <= 0:
                 break
-            text = chunk.text[:remaining]
-            opening_parts.append(text)
-            remaining -= len(text)
-        if remaining <= 0:
-            break
     book_ctx = BookContext(
         title=book_title,
         author=book_author,
@@ -1529,6 +1572,7 @@ def run_book(args) -> dict:
         sections=selected_chapter_numbers,
         new_voice_direction=getattr(args, "new_voice_direction", False),
         engine_settings=getattr(engine, "synthesis_settings", {}),
+        user_upload_id=user_upload_id,
     )
     run_context_path = build_run_context_path(build_dir)
     prepare_run_context(
@@ -1546,7 +1590,7 @@ def run_book(args) -> dict:
 
     print(f"Rendition:   {rendition}  (narrator={narrator_voice_id})")
     print(f"Cast mode:   {args.cast_mode}")
-    print(f"R2 prefix:   books/{author_slug}/{title_slug}/audio/{rendition}/builds/{build_id}/")
+    print(f"R2 prefix:   {output_prefix}/audio/{rendition}/builds/{build_id}/")
     print(f"Local:       {os.path.abspath(build_dir)}/")
     print(f"Run context: {run_context_path}")
     director.build_dir = Path(build_dir)
@@ -1667,14 +1711,14 @@ def run_book(args) -> dict:
                 [direction_chapter],
             )
             _write_json(chapter_direction_path, direction_payload)
-        elif getattr(args, "new_voice_direction", False):
+        elif user_upload_id is None and getattr(args, "new_voice_direction", False):
             cache_message = (
                 "voice direction cache disabled by --new-voice-direction; "
                 "generating fresh direction"
             )
             print(f"    {cache_message}")
             logger.info("Chapter %d %s", ch_num, cache_message)
-        elif chunks:
+        elif user_upload_id is None:
             cached = _load_or_copy_chapter_direction(
                 book_dir=book_dir,
                 build_dir=build_dir,
@@ -1884,10 +1928,9 @@ def run_book(args) -> dict:
     if getattr(args, "upload", False):
         print("\nUploading to R2 ...")
         logger.info(
-            "Uploading to R2 bucket=%s prefix=books/%s/%s/",
+            "Uploading to R2 bucket=%s prefix=%s/",
             R2_BUCKET,
-            author_slug,
-            title_slug,
+            output_prefix,
         )
         with Heartbeat(logger, "Uploading build to R2"):
             uploaded = upload_build(
@@ -1898,8 +1941,8 @@ def run_book(args) -> dict:
                 force=getattr(args, "force", False),
             )
         print("Upload complete.")
-        print(f"R2 prefix: books/{author_slug}/{title_slug}/")
-        logger.info("Upload complete: books/%s/%s/", author_slug, title_slug)
+        print(f"R2 prefix: {output_prefix}/")
+        logger.info("Upload complete: %s/", output_prefix)
 
     return {
         "build_id": build_id,
@@ -1972,6 +2015,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     run = subparsers.add_parser("run")
     add_run_arguments(run)
+    run.add_argument("--user-upload-id", help=argparse.SUPPRESS)
 
     parse = subparsers.add_parser("parse")
     parse.add_argument("--epub", required=True)
@@ -2062,7 +2106,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.command == "run":
-        run_book(args)
+        if args.user_upload_id is None:
+            run_book(args)
+        else:
+            previous_logging = logging.root.manager.disable
+            try:
+                logging.disable(logging.CRITICAL)
+                with open(os.devnull, "w", encoding="utf-8") as quiet, redirect_stdout(quiet), redirect_stderr(quiet):
+                    run_book(args)
+            except Exception as error:
+                print(f"Account document generation failed: {type(error).__name__}")
+                return 1
+            finally:
+                logging.disable(previous_logging)
         return 0
 
     if args.command == "chunk":

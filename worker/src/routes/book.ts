@@ -6,7 +6,7 @@ import type { Env } from "../types";
 import { adminCredentialStatus } from "../utils/google-admin";
 import { noStore } from "../utils/job-auth";
 import { createOpenAPIApp } from "../utils/openapi-app";
-import { r2Key } from "../utils/r2-keys";
+import { isUserBook, r2Key } from "../utils/r2-keys";
 
 const ParamsSchema = z.object({
 	author: SlugSchema.openapi({
@@ -139,6 +139,7 @@ const deleteRoute = createRoute({
 		},
 		400: managementError,
 		401: managementError,
+		404: managementError,
 		409: managementError,
 		429: managementError,
 		503: managementError,
@@ -215,6 +216,9 @@ app.openapi(route, async (c) => {
 });
 
 app.openapi(managementRoute, async (c) => {
+	const params = c.req.valid("param");
+	if (isUserBook(params.author, params.title))
+		return c.json({ error: { code: "NOT_FOUND", message: "Book not found" } }, 404, noStore);
 	const auth = await adminCredentialStatus(c.req.raw, c.env);
 	if (auth)
 		return c.json(
@@ -326,6 +330,9 @@ async function removeCatalogEntry(
 }
 
 app.openapi(deleteRoute, async (c) => {
+	const params = c.req.valid("param");
+	if (isUserBook(params.author, params.title))
+		return c.json({ error: { code: "NOT_FOUND", message: "Book not found" } }, 404, noStore);
 	const auth = await adminCredentialStatus(c.req.raw, c.env);
 	if (auth)
 		return c.json(

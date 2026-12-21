@@ -1,6 +1,6 @@
 import type { Env } from "../types";
 
-async function equalSecrets(a: string, b: string): Promise<boolean> {
+export async function equalSecrets(a: string, b: string): Promise<boolean> {
 	const encoder = new TextEncoder();
 	const [left, right] = await Promise.all([
 		crypto.subtle.digest("SHA-256", encoder.encode(a)),

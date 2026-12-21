@@ -38,6 +38,30 @@ Automatic source and owner-document consumers require complete audio: skipped
 body chunks fail the build before publishing a completion pointer or reporting
 job success. They retain validated checkpoints for repair/retry.
 
+## Account document uploads
+
+Signed-in readers can import the same bounded PDF, DOCX, TXT and pasted text
+formats. A new upload defaults to private. The user's permission to process
+the document is required in both modes. Public sharing requires separate,
+explicit distribution consent. The PC checks the claimed provenance includes
+the matching `ownerupload:{uuid}` identity, `user_upload: true`, selected
+visibility, permission to process, and a publication acknowledgement that
+matches the visibility. It accepts only standard local generation.
+
+The `user_documents` claim capability gates these jobs separately from legacy
+owner documents. The PC sends `X-Lease-Token` alongside its PC credential on
+original download and on `PUT /internal/uploads/{uuid}/reading`. It verifies
+the original hash, extracts the EPUB in the bounded subprocess, validates the
+result's identity, language, rights metadata, archive and nonempty spoken text,
+then sends the raw EPUB to the reading endpoint before starting audio. The
+creator can read the validated copy while processing continues. The extraction
+records private-use permission or explicit public-distribution permission in
+the EPUB as appropriate. Fixed local Kokoro or Qwen synthesis and WhisperX
+produce the normal section artifacts without an LLM client. Legacy catalog
+refresh does not run. Studio shows a generic operational entry for these jobs.
+
+## Consumer runtime
+
 Operators may set `OPENSHELF_ENGLISH_PYTHON` to an isolated healthy Python >=3.12
 interpreter for standard English Kokoro jobs. The consumer probes Kokoro,
 WhisperX >=3.8.4 and pipeline dependencies before advertising standard-English

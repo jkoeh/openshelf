@@ -5,9 +5,11 @@ import { adminCredentialStatus } from "../utils/google-admin";
 import { credentialStatus, noStore } from "../utils/job-auth";
 import { createOpenAPIApp } from "../utils/openapi-app";
 
-const MAX_BYTES = 16 * 1024 * 1024;
+export const MAX_DOCUMENT_BYTES = 16 * 1024 * 1024;
+const MAX_READING_BYTES = 32 * 1024 * 1024;
+const MAX_TEXT_LENGTH = 2_000_000;
 const Format = z.enum(["pdf", "docx", "txt"]);
-const Upload = z.object({
+export const OwnerUpload = z.object({
 	id: z.string().uuid(),
 	source_id: z.string(),
 	title: z.string(),
@@ -19,7 +21,7 @@ const Upload = z.object({
 	title_slug: z.string().nullable().optional(),
 	job_id: z.string().nullable().optional(),
 });
-const Meta = z.object({
+export const DocumentMeta = z.object({
 	title: z
 		.string()
 		.trim()
@@ -34,9 +36,9 @@ const Meta = z.object({
 		.regex(/^[^\p{Cc}]+$/u),
 	language: z.enum(["en", "zh"]),
 	format: Format,
-	publish: z.literal("yes"),
 });
-const Id = z.object({ id: z.string().uuid() });
+const Meta = DocumentMeta.extend({ publish: z.literal("yes") });
+export const UploadId = z.object({ id: z.string().uuid() });
 const error = { description: "Error", content: { "application/json": { schema: ErrorSchema } } };
 const owner = createOpenAPIApp<{ Bindings: Env }>();
 const internal = createOpenAPIApp<{ Bindings: Env }>();
@@ -54,7 +56,7 @@ const create = createRoute({
 	responses: {
 		201: {
 			description: "Uploaded; request generation separately",
-			content: { "application/json": { schema: Upload } },
+			content: { "application/json": { schema: OwnerUpload } },
 		},
 		400: error,
 		401: error,
@@ -71,7 +73,7 @@ const list = createRoute({
 	responses: {
 		200: {
 			description: "Uploads",
-			content: { "application/json": { schema: z.object({ uploads: z.array(Upload) }) } },
+			content: { "application/json": { schema: z.object({ uploads: z.array(OwnerUpload) }) } },
 		},
 		401: error,
 		429: error,
@@ -82,8 +84,8 @@ const download = createRoute({
 	method: "get",
 	path: "/{id}",
 	tags: ["owner-documents-internal"],
-	summary: "PC downloads the immutable original document",
-	request: { params: Id },
+	summary: "PC downloads the immutable original, with a current job lease for account uploads",
+	request: { params: UploadId, headers: z.object({ "x-lease-token": z.string().optional() }) },
 	responses: {
 		200: {
 			description: "Original document bytes",
@@ -96,6 +98,101 @@ const download = createRoute({
 		503: error,
 	},
 });
+const saveReading = createRoute({
+	method: "put",
+	path: "/{id}/reading",
+	tags: ["owner-documents-internal"],
+	summary: "PC stores the validated reading EPUB using the account upload's current job lease",
+	request: {
+		params: UploadId,
+		headers: z.object({ "x-lease-token": z.string().uuid().optional() }),
+		body: {
+			required: true,
+			content: { "application/epub+zip": { schema: { type: "string", format: "binary" } } },
+		},
+	},
+	responses: {
+		200: {
+			description: "Reading EPUB ready",
+			content: { "application/json": { schema: z.object({ reading_ready: z.literal(true) }) } },
+		},
+		400: error,
+		401: error,
+		404: error,
+		409: error,
+		413: error,
+		429: error,
+		503: error,
+	},
+});
+
+export async function readBoundedBytes(request: Request, maxBytes: number) {
+	const length = Number(request.headers.get("Content-Length"));
+	if (length > maxBytes) return null;
+	const reader = request.body?.getReader();
+	if (!reader) return new Uint8Array(0);
+	const declared = Number.isInteger(length) && length > 0 ? new Uint8Array(length) : null;
+	const chunks: Uint8Array[] = [];
+	let size = 0;
+	try {
+		for (;;) {
+			const { value, done } = await reader.read();
+			if (done) break;
+			size += value.byteLength;
+			if (size > maxBytes || (declared && size > declared.length)) {
+				await reader.cancel();
+				return null;
+			}
+			if (declared) declared.set(value, size - value.byteLength);
+			else chunks.push(value);
+		}
+	} finally {
+		reader.releaseLock();
+	}
+	if (declared) return declared.subarray(0, size);
+	const bytes = new Uint8Array(size);
+	let offset = 0;
+	for (const chunk of chunks) {
+		bytes.set(chunk, offset);
+		offset += chunk.length;
+	}
+	return bytes;
+}
+
+function isZip(bytes: Uint8Array) {
+	return bytes[0] === 80 && bytes[1] === 75 && bytes[2] === 3 && bytes[3] === 4;
+}
+
+export function isValidDocument(bytes: Uint8Array, format: z.infer<typeof Format>) {
+	if (bytes.length === 0) return false;
+	if (format === "pdf") return new TextDecoder().decode(bytes.subarray(0, 5)) === "%PDF-";
+	if (format === "docx") return isZip(bytes);
+	// Three UTF-8 bytes per UTF-16 code unit, plus a possible UTF-8 BOM.
+	if (bytes.length > 3 * MAX_TEXT_LENGTH + 3) return false;
+	try {
+		const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes);
+		return text.length <= MAX_TEXT_LENGTH && !!text.trim() && !text.includes("\0");
+	} catch {
+		return false;
+	}
+}
+
+export async function sha256Hex(bytes: Uint8Array<ArrayBuffer>) {
+	const digest = await crypto.subtle.digest("SHA-256", bytes);
+	return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+export function originalDocumentKey(id: string, format: string) {
+	return `owner-uploads/${id}/original.${format}`;
+}
+
+export function readingEpubKey(id: string) {
+	return `user-books/${id}/reading.epub`;
+}
+
+const leaseGuard = `EXISTS(SELECT 1 FROM generation_jobs j WHERE j.source_id=owner_uploads.source_id
+	AND j.state='running' AND j.lease_token=? AND j.lease_until>?)`;
+const activeUpload = `SELECT 1 FROM owner_uploads WHERE id=? AND user_id IS NOT NULL AND ${leaseGuard}`;
 owner.openapi(create, async (c) => {
 	if (!c.env.JOB_DB)
 		return c.json(
@@ -106,49 +203,13 @@ owner.openapi(create, async (c) => {
 	if (auth)
 		return c.json({ error: { code: "UNAUTHORIZED", message: "Owner sign-in required" } }, auth);
 	const meta = c.req.valid("query");
-	const length = Number(c.req.header("Content-Length"));
-	if (length > MAX_BYTES)
+	const bytes = await readBoundedBytes(c.req.raw, MAX_DOCUMENT_BYTES);
+	if (!bytes)
 		return c.json(
 			{ error: { code: "TOO_LARGE", message: "Documents must be at most 16 MiB" } },
 			413,
 		);
-	const reader = c.req.raw.body?.getReader();
-	const chunks: Uint8Array[] = [];
-	let size = 0;
-	if (reader) {
-		while (true) {
-			const { value, done } = await reader.read();
-			if (done) break;
-			size += value.byteLength;
-			if (size > MAX_BYTES) {
-				await reader.cancel();
-				return c.json(
-					{ error: { code: "TOO_LARGE", message: "Documents must be at most 16 MiB" } },
-					413,
-				);
-			}
-			chunks.push(value);
-		}
-	}
-	const bytes = new Uint8Array(size);
-	let offset = 0;
-	for (const chunk of chunks) {
-		bytes.set(chunk, offset);
-		offset += chunk.length;
-	}
-	let valid = size > 0;
-	if (meta.format === "pdf") valid &&= new TextDecoder().decode(bytes.slice(0, 5)) === "%PDF-";
-	if (meta.format === "docx")
-		valid &&= bytes[0] === 80 && bytes[1] === 75 && bytes[2] === 3 && bytes[3] === 4;
-	if (meta.format === "txt") {
-		try {
-			const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes);
-			valid &&= !!text.trim() && !text.includes("\0") && text.length <= 2_000_000;
-		} catch {
-			valid = false;
-		}
-	}
-	if (!valid)
+	if (!isValidDocument(bytes, meta.format))
 		return c.json(
 			{
 				error: {
@@ -158,13 +219,11 @@ owner.openapi(create, async (c) => {
 			},
 			400,
 		);
-	const sha256 = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)), (b) =>
-		b.toString(16).padStart(2, "0"),
-	).join("");
+	const sha256 = await sha256Hex(bytes);
 	const id = crypto.randomUUID();
 	const source_id = `ownerupload:${id}`;
 	const created_at = new Date().toISOString();
-	const key = `owner-uploads/${id}/original.${meta.format}`;
+	const key = originalDocumentKey(id, meta.format);
 	await c.env.R2_BUCKET.put(key, bytes, {
 		httpMetadata: { contentType: "application/octet-stream" },
 		customMetadata: { sha256 },
@@ -189,8 +248,8 @@ owner.openapi(create, async (c) => {
 				}),
 			),
 			c.env.JOB_DB.prepare(
-				"INSERT INTO owner_uploads(id,source_id,format,sha256,byte_size,created_at) VALUES(?,?,?,?,?,?)",
-			).bind(id, source_id, meta.format, sha256, size, created_at),
+				"INSERT INTO owner_uploads(id,source_id,format,sha256,byte_size,created_at,visibility) VALUES(?,?,?,?,?,?,'public')",
+			).bind(id, source_id, meta.format, sha256, bytes.length, created_at),
 		]);
 	} catch (exc) {
 		await c.env.R2_BUCKET.delete(key);
@@ -220,8 +279,8 @@ owner.openapi(list, async (c) => {
 	if (auth)
 		return c.json({ error: { code: "UNAUTHORIZED", message: "Owner sign-in required" } }, auth);
 	const result = await c.env.JOB_DB.prepare(
-		"SELECT u.id,u.source_id,b.title,b.author,b.language,u.format,u.created_at,b.author_slug,b.title_slug,(SELECT j.id FROM generation_jobs j WHERE j.source_id=u.source_id AND j.stage<>'deleted' ORDER BY j.created_at DESC LIMIT 1) AS job_id FROM owner_uploads u JOIN source_books b ON b.source_id=u.source_id ORDER BY u.created_at DESC LIMIT 30",
-	).all<z.infer<typeof Upload>>();
+		"SELECT u.id,u.source_id,b.title,b.author,b.language,u.format,u.created_at,b.author_slug,b.title_slug,(SELECT j.id FROM generation_jobs j WHERE j.source_id=u.source_id AND j.stage<>'deleted' ORDER BY j.created_at DESC LIMIT 1) AS job_id FROM owner_uploads u JOIN source_books b ON b.source_id=u.source_id WHERE u.user_id IS NULL ORDER BY u.created_at DESC LIMIT 30",
+	).all<z.infer<typeof OwnerUpload>>();
 	return c.json({ uploads: result.results }, 200, noStore);
 });
 internal.openapi(download, async (c) => {
@@ -233,13 +292,16 @@ internal.openapi(download, async (c) => {
 	const auth = await credentialStatus(c.req.raw, c.env, c.env.PC_TOKEN);
 	if (auth)
 		return c.json({ error: { code: "UNAUTHORIZED", message: "PC credential required" } }, auth);
-	const row = await c.env.JOB_DB.prepare("SELECT format FROM owner_uploads WHERE id=?")
-		.bind(c.req.valid("param").id)
+	const { id } = c.req.valid("param");
+	const lease = c.req.header("X-Lease-Token") ?? "";
+	const row = await c.env.JOB_DB.prepare(
+		`SELECT format FROM owner_uploads WHERE id=? AND (user_id IS NULL OR ${leaseGuard})`,
+	)
+		.bind(id, lease, new Date().toISOString())
 		.first<{ format: string }>();
-	const object = row
-		? await c.env.R2_BUCKET.get(`owner-uploads/${c.req.valid("param").id}/original.${row.format}`)
-		: null;
-	if (!object) return c.json({ error: { code: "NOT_FOUND", message: "Document not found" } }, 404);
+	const object = row ? await c.env.R2_BUCKET.get(originalDocumentKey(id, row.format)) : null;
+	if (!object)
+		return c.json({ error: { code: "NOT_FOUND", message: "Document not found" } }, 404, noStore);
 	return new Response(object.body, {
 		headers: {
 			"Content-Type": "application/octet-stream",
@@ -247,5 +309,72 @@ internal.openapi(download, async (c) => {
 			...noStore,
 		},
 	});
+});
+internal.openapi(saveReading, async (c) => {
+	const db = c.env.JOB_DB;
+	if (!db)
+		return c.json(
+			{ error: { code: "UNAVAILABLE", message: "Document uploads are not configured" } },
+			503,
+			noStore,
+		);
+	const auth = await credentialStatus(c.req.raw, c.env, c.env.PC_TOKEN);
+	if (auth)
+		return c.json(
+			{ error: { code: "UNAUTHORIZED", message: "PC credential required" } },
+			auth,
+			noStore,
+		);
+
+	const { id } = c.req.valid("param");
+	const lease = c.req.valid("header")["x-lease-token"] ?? "";
+	if (!(await db.prepare(activeUpload).bind(id, lease, new Date().toISOString()).first()))
+		return c.json({ error: { code: "NOT_FOUND", message: "Document not found" } }, 404, noStore);
+
+	if (c.req.header("Content-Type") !== "application/epub+zip")
+		return c.json(
+			{ error: { code: "INVALID_EPUB", message: "An EPUB body is required" } },
+			400,
+			noStore,
+		);
+	const bytes = await readBoundedBytes(c.req.raw, MAX_READING_BYTES);
+	if (!bytes)
+		return c.json(
+			{ error: { code: "TOO_LARGE", message: "Reading EPUBs must be at most 32 MiB" } },
+			413,
+			noStore,
+		);
+	if (!isZip(bytes))
+		return c.json(
+			{ error: { code: "INVALID_EPUB", message: "EPUB ZIP data is required" } },
+			400,
+			noStore,
+		);
+	const sha256 = await sha256Hex(bytes);
+	if (!(await db.prepare(activeUpload).bind(id, lease, new Date().toISOString()).first()))
+		return c.json({ error: { code: "LEASE_LOST", message: "Lease expired" } }, 409, noStore);
+
+	const key = readingEpubKey(id);
+	const stored = await c.env.R2_BUCKET.put(key, bytes, {
+		httpMetadata: { contentType: "application/epub+zip" },
+		customMetadata: { sha256 },
+		onlyIf: { etagDoesNotMatch: "*" },
+	});
+	if (!stored && (await c.env.R2_BUCKET.head(key))?.customMetadata?.sha256 !== sha256)
+		return c.json(
+			{ error: { code: "READING_CONFLICT", message: "A different reading copy already exists" } },
+			409,
+			noStore,
+		);
+	const result = await db
+		.prepare(
+			`UPDATE owner_uploads SET reading_sha256=? WHERE id=? AND user_id IS NOT NULL
+			AND (reading_sha256 IS NULL OR reading_sha256=?) AND ${leaseGuard}`,
+		)
+		.bind(sha256, id, sha256, lease, new Date().toISOString())
+		.run();
+	if (!result.meta.changes)
+		return c.json({ error: { code: "LEASE_LOST", message: "Lease expired" } }, 409, noStore);
+	return c.json({ reading_ready: true as const }, 200, noStore);
 });
 export { owner, internal };

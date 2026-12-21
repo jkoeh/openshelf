@@ -1,6 +1,7 @@
 import { type JWTVerifyGetKey, createRemoteJWKSet, jwtVerify } from "jose";
 import type { Env } from "../types";
 import { authorized } from "./job-auth";
+import { sessionUser } from "./session";
 
 const OWNER_EMAIL = "johnkoeh@gmail.com";
 const googleKeys = createRemoteJWKSet(new URL("https://www.googleapis.com/oauth2/v3/certs"), {
@@ -9,12 +10,12 @@ const googleKeys = createRemoteJWKSet(new URL("https://www.googleapis.com/oauth2
 	timeoutDuration: 3_000,
 });
 
-export async function verifyGoogleIdToken(
+export async function verifyGoogleIdentity(
 	token: string,
 	clientId: string,
 	keys: JWTVerifyGetKey = googleKeys,
-): Promise<boolean> {
-	if (token.length < 100 || token.length > 4096 || !clientId) return false;
+) {
+	if (token.length < 100 || token.length > 4096 || !clientId) return null;
 	try {
 		const { payload } = await jwtVerify(token, keys, {
 			audience: clientId,
@@ -22,12 +23,42 @@ export async function verifyGoogleIdToken(
 			algorithms: ["RS256"],
 			maxTokenAge: "1h",
 			clockTolerance: 5,
-			requiredClaims: ["sub", "iat", "exp", "email", "email_verified"],
+			requiredClaims: ["sub", "iat", "exp", "email"],
 		});
-		return payload.email === OWNER_EMAIL && payload.email_verified === true;
+		if (
+			typeof payload.sub !== "string" ||
+			!/^[\x21-\x7e]{1,255}$/.test(payload.sub) ||
+			typeof payload.iat !== "number" ||
+			!Number.isSafeInteger(payload.iat) ||
+			typeof payload.exp !== "number" ||
+			!Number.isSafeInteger(payload.exp) ||
+			payload.exp <= payload.iat ||
+			typeof payload.email !== "string" ||
+			payload.email.length < 3 ||
+			payload.email.length > 320 ||
+			payload.aud !== clientId ||
+			(payload.azp !== undefined && payload.azp !== clientId)
+		) {
+			return null;
+		}
+		return {
+			sub: payload.sub,
+			email: payload.email,
+			admin: payload.email === OWNER_EMAIL && payload.email_verified === true,
+			nonce: typeof payload.nonce === "string" ? payload.nonce : null,
+		};
 	} catch {
-		return false;
+		return null;
 	}
+}
+
+export async function verifyGoogleIdToken(
+	token: string,
+	clientId: string,
+	keys: JWTVerifyGetKey = googleKeys,
+): Promise<boolean> {
+	const identity = await verifyGoogleIdentity(token, clientId, keys);
+	return identity?.admin === true && identity.nonce === null;
 }
 
 export async function googleCredentialStatus(request: Request, env: Env): Promise<0 | 401 | 429> {
@@ -41,5 +72,6 @@ export async function googleCredentialStatus(request: Request, env: Env): Promis
 
 export async function adminCredentialStatus(request: Request, env: Env): Promise<0 | 401 | 429> {
 	if (await authorized(request, env.OWNER_TOKEN)) return 0;
+	if ((await sessionUser(request, env))?.admin) return 0;
 	return googleCredentialStatus(request, env);
 }

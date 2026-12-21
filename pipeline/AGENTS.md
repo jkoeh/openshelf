@@ -39,6 +39,14 @@ DOCX uses standard-library ZIP/XML parsing, rejects DTD/entities in supported XM
 encodings, and executes no macros or external resources. Extraction runs in a
 60-second subprocess; pypdf configuration limits decoded stream sizes and parsing.
 
+Signed-in account uploads reuse document extraction. The PC claims them only
+with `user_documents` capability, uses its lease to access the original and
+upload the validated reading EPUB, and synthesizes with a fixed local Kokoro
+or Qwen voice and WhisperX. It creates no LLM client for these jobs. New account
+uploads use UUID-scoped local and R2 storage in both visibility modes. Their
+titles, authors and text stay out of consumer and Studio logs, and their builds
+do not participate in the legacy catalog upload or sync.
+
 For any TTS engine work, start with
 `pipeline/docs/engine-knowledge-base.md`, then open only the relevant adapter
 under `pipeline/src/openshelf/pipeline/engines/`.

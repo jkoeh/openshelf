@@ -4,6 +4,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { getPlatformProxy, unstable_splitSqlQuery as splitSqlQuery, unstable_dev } from "wrangler";
 import type { D1Database, R2Bucket } from "@cloudflare/workers-types";
 import { sourceTitleSlug } from "../../src/utils/source-editions";
+import { seedSession } from "../session";
 
 export const apiBase = "http://127.0.0.1:8788/api/v1";
 export const pcToken = "browser-test-pc-token-longer-than-twenty-four";
@@ -27,6 +28,7 @@ export interface ClaimedJob {
   build_id: string;
   lease_token: string;
   epub_sha256: string;
+  provenance: { user_upload?: boolean; upload_id?: string };
 }
 
 export async function api(path: string, body?: unknown, token?: string) {
@@ -75,6 +77,18 @@ export async function startHarness() {
   }
 
   return {
+    async signIn() {
+      // The Metro loopback proxy forwards to this Worker origin. No HTTP
+      // route, test credential or identity bypass is added to the Worker.
+      return seedSession(proxy.env.JOB_DB, { origin: new URL(apiBase).origin });
+    },
+    async uploadReading(job: ClaimedJob, epub: Uint8Array) {
+      const response = await fetch(`${apiBase}/internal/uploads/${job.provenance.upload_id}/reading`, {
+        method: "PUT", headers: { Authorization: `Bearer ${pcToken}`, "Content-Type": "application/epub+zip",
+          "X-Lease-Token": job.lease_token }, body: Buffer.from(epub),
+      });
+      if (!response.ok) throw new Error(`Reading upload: ${response.status} ${await response.text()}`);
+    },
     async cache(edition: Edition, epub: Uint8Array) {
       await api("/internal/source-books/sync", { books: [{ ...edition,
         provenance: { rights_statement: "Public domain in the USA.", source_url: edition.epub_url,
@@ -86,8 +100,8 @@ export async function startHarness() {
       });
       if (!response.ok) throw new Error(`Cache upload: ${response.status} ${await response.text()}`);
     },
-    async claim(mandarin = false, documents = false): Promise<ClaimedJob | null> {
-      const response = await api("/internal/generation-jobs/claim", { mandarin, expressive: false, documents }, pcToken) as { job: ClaimedJob | null };
+    async claim(mandarin = false, documents = false, user_documents = false): Promise<ClaimedJob | null> {
+      const response = await api("/internal/generation-jobs/claim", { mandarin, expressive: false, documents, user_documents }, pcToken) as { job: ClaimedJob | null };
       return response.job;
     },
     async fail(job: ClaimedJob) {
@@ -98,8 +112,9 @@ export async function startHarness() {
     async publish(edition: Edition, job: ClaimedJob, build = job.build_id, retained: string[] = []) {
       const rendition = edition.language === "zh" ? "qwen3-serena" : "kokoro-af-heart";
       const titleSlug = edition.title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
-      const title = await sourceTitleSlug(titleSlug || "untitled", edition.source_id);
-      const root = `books/openshelf/${title}`;
+      const account = job.provenance?.user_upload;
+      const title = account ? job.provenance.upload_id! : await sourceTitleSlug(titleSlug || "untitled", edition.source_id);
+      const root = account ? `user-books/${title}` : `books/openshelf/${title}`;
       const prefix = `${root}/audio/${rendition}/builds/${build}`;
       const audio = new Uint8Array(await readFile(join(workerRoot, "tests/browser/playback.m4a")));
       const sections = edition.texts.map((text, index) => ({ sequence: index + 1, section_type: "chapter",
@@ -129,6 +144,15 @@ export async function startHarness() {
           engine: edition.language === "zh" ? "qwen3" : "kokoro", display: edition.language === "zh" ? "Serena" : "Heart",
           current_build: build, available_builds: [build, ...retained] } },
       }));
+      if (account) {
+        const reading = await proxy.env.R2_BUCKET.get(`${root}/reading.epub`);
+        if (!reading) throw new Error("Missing fixture reading copy");
+        await proxy.env.R2_BUCKET.put(`${root}/book.epub`, await reading.arrayBuffer());
+        await api(`/internal/generation-jobs/${job.id}/finish`, {
+          lease_token: job.lease_token, success: true, author_slug: "user-book", title_slug: title,
+        }, pcToken);
+        return { author: "user-book", title, rendition, build };
+      }
       await proxy.env.R2_BUCKET.put("catalog.json", JSON.stringify({ version: 2, books: [{
         author: edition.author, author_slug: "openshelf", title: edition.title, title_slug: title,
         source: edition.source_id.startsWith("ownerupload:") ? "local" : edition.source_id.startsWith("wikisource:") ? "wikisource" : "gutenberg",

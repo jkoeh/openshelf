@@ -5,6 +5,7 @@ compatibility_date = "2024-12-01"
 compatibility_flags = ["nodejs_compat"]
 
 [vars]
+GOOGLE_CLIENT_ID = "openshelf-test.apps.googleusercontent.com"
 PC_TOKEN = "browser-test-pc-token-longer-than-twenty-four"
 OWNER_TOKEN = "browser-test-owner-token-longer-than-twenty-four"
 

@@ -77,6 +77,8 @@ period = 60
 
 [env.production]
 name = "openshelf-api"
+workers_dev = true
+routes = [{ pattern = "openshelf.johannkoeh.io/api/v1/*", zone_name = "johannkoeh.io" }]
 
 [env.production.vars]
 GOOGLE_CLIENT_ID = "121946934713-47vg0jerk474j3jta9tkp52j1ta50sjc.apps.googleusercontent.com"

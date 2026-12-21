@@ -68,15 +68,21 @@ reading and generation use this contract. The internal source-EPUB upload route
 uses a binary EPUB body, an indexed provider ID and the existing PC credential;
 its Zod route documents size/type/auth errors. Inline source reading uses the
 validated R2 cache independently of upstream access and audio generation.
-Owner document IDs are accepted only in owner/internal generation contexts;
-they cannot enter public source search or source-EPUB download routes.
+Document upload IDs are excluded from public source search and source-EPUB
+download. The account upload routes resolve ownership through the session,
+and the internal account original and reading routes additionally check a
+live job lease. See [Account document imports](user-uploads.md).
 
 For generation routes, each request/response stays in `createRoute` Zod schemas.
 Owner and PC bearer tokens are distinct Worker secrets. Browser admin actions
-may instead use a Google-signed ID token validated against the configured
-OAuth client ID and exact verified owner email. No job route is cached.
-The PC may finish only while its lease token matches; completion validates the
-published R2 build and current D1 publication row before returning success.
+can use the same-origin Google-backed OpenShelf session for the exact verified
+owner. Existing owner clients may still use a Google-signed ID token validated
+against the configured OAuth client ID and exact verified owner email. See
+[browser sessions](sessions.md) for session issuance and access controls. No job
+route is cached.
+The PC may finish only while its lease token matches. Legacy completion
+validates the published R2 build and current D1 publication row before returning
+success. Account uploads follow [the creator and publication policy](user-jobs.md).
 Public source and publication searches query D1 with no-store responses. The
 PC-authenticated catalog sync/reconciliation routes derive metadata from R2
 manifests; the public catalog never scans R2 or reads catalog.json. The database can be

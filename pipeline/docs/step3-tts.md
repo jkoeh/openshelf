@@ -575,6 +575,9 @@ and debugging, but Kokoro token timestamps are not serialized into
 
 All engines use `WhisperXAligner` for final sync. The aligner wraps `word_aligner.py` and converts `WordEntry(word, start, end, chunk_idx)` to `WordTimestamp(word, start, end)` at its return boundary. `WhisperXAligner` also declares support for context trimming, but rolling synthesis context is used only when `OPENSHELF_TTS_ROLLING_CONTEXT=1` and the aligner supports context trim. WhisperX is lazy-imported and fully mocked in tests.
 
+Account-document runs place WhisperX's temporary audio in the UUID-scoped local
+book directory. The aligner removes temporary audio when each call returns.
+
 When `word_aligner.py` splits an alignment chunk into sentence-sized WhisperX
 segments, it first loads the audio and resolves every segment window to a
 finite `[start, end]` range. The final chunk/unit uses the actual audio duration

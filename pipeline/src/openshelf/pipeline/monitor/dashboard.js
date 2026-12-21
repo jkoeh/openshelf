@@ -15,7 +15,7 @@ async function api(path, data) {
 function element(tag, text, className) { const node = document.createElement(tag); if (text !== undefined) node.textContent = text; if (className) node.className = className; return node; }
 function stage(job) {
   if (job.state === 'queued') return [0, 'Waiting in the wings', 'Queued · ready when the consumer is free'];
-  if (job.state === 'completed') return [100, 'Ready for the bookshelf', 'Audio published'];
+  if (job.state === 'completed') return [100, 'Ready for the bookshelf', job.source_id === 'user-document' ? 'Audio ready' : 'Audio published'];
   if (['claimed', 'download', 'parse', 'direction', 'preparing'].includes(job.stage)) return [25, 'Ruffling the pages', 'Preparing the book for narration'];
   return [50, 'Hooting the story to life', 'Creating, aligning, and publishing audio'];
 }
@@ -39,6 +39,7 @@ async function jobAction(job, action) {
 }
 function actions(job) {
   const node = element('div', undefined, 'book-actions');
+  if (job.source_id === 'user-document') return node;
   if (job.state === 'queued') node.append(button(job.priority ? '↓ Normal priority' : '↑ Move up next', () => jobAction(job, job.priority ? 'normal' : 'high')));
   if (['queued','running'].includes(job.state)) node.append(button('Cancel', () => jobAction(job, 'cancel'), 'secondary cancel'));
   if (['failed','canceled'].includes(job.state) && job.attempts < 3) node.append(button('Retry', () => jobAction(job, 'retry')));
