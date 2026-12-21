@@ -59,7 +59,8 @@ npm run build:web
 - Biome enforced: tabs, 100 char line width
 - Route files in `app/` are thin — delegate to components
 - `tests/browser/studio-narration.pw.ts` serves the Studio dashboard assets
-  with fixture jobs to check queue and history labels without a live consumer.
+  with fixture jobs to check narrator labels, refreshable generation details,
+  history and redaction without a live consumer.
 - `tests/browser/standard-ebooks.pw.ts` checks Standard Ebooks source labels,
   encoded edition-path navigation, immediate EPUB reading and exact job identity.
 - Business logic lives in `lib/` (pure TS, no React imports)

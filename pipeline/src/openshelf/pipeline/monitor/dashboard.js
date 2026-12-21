@@ -27,6 +27,87 @@ function stage(job) {
   return [50, 'Hooting the story to life', 'Creating, aligning, and publishing audio'];
 }
 function button(text, fn, style = 'secondary') { const node = element('button', text, style); node.disabled = busy; node.addEventListener('click', fn); return node; }
+const steps = {
+  claimed: ['Preparing the book', 'A consumer has picked up this job.'],
+  preparing: ['Preparing the book', 'Checking the source and preparing the reading copy.'],
+  download: ['Getting the source', 'Fetching and validating the book.'],
+  parse: ['Preparing the text', 'Extracting text and splitting it into sections.'],
+  direction: ['Preparing narration', 'Setting up the voice and speech segments for this section.'],
+  synthesis: ['Narrating and aligning', 'Each chunk is narrated, matched to word timings and saved before the next one starts.'],
+  alignment: ['Aligning words', 'Matching spoken words to their positions in the audio.'],
+  finishing: ['Finishing the section', 'The section needs encoded audio and validated word timings before the book can be published.'],
+  encode: ['Encoding audio', 'Converting the recorded audio to AAC for playback.'],
+  packaging: ['Finalizing the book', 'All sections have local saves. The book still needs to be packaged and published.'],
+  upload: ['Uploading the book', 'Sending the audio, text and playback files to storage.'],
+  verification: ['Checking publication', 'Upload finished. Waiting for the publication check.'],
+};
+function stepInfo(job, progress) {
+  if (job.status.startsWith('Stuck')) return ['Lease expired', 'Heartbeat overdue. An eligible consumer can reclaim this job.'];
+  if (job.state === 'queued') return ['Waiting in the queue', 'An available consumer with the required voice will pick up this job.'];
+  if (job.state === 'completed') return ['Audio ready', 'Narration and publication are complete.'];
+  if (job.state === 'failed') return ['Generation failed', job.error_code ? `Reported error · ${job.error_code}` : 'No further error information was reported.'];
+  if (job.state === 'canceled') return ['Generation canceled', 'This attempt was stopped before publication.'];
+  if (!progress && job.stage === 'synthesis') return ['Creating audio', 'The consumer is generating or publishing audio. Section counts are unavailable.'];
+  return steps[progress?.step || job.stage] || ['In progress', 'Waiting for the next update from the consumer.'];
+}
+function meter(label, count, total) {
+  const bar = element('progress', undefined, 'save-progress');
+  bar.max = total; bar.value = count; bar.setAttribute('aria-label',label);
+  return bar;
+}
+let selectedId;
+function renderDetails() {
+  const job = [...snapshot.active, ...snapshot.recent].find(item => item.id === selectedId);
+  const content = $('detail-content');
+  content.replaceChildren();
+  if (!job) {
+    content.append(element('p', 'This job is no longer in the queue or recent history.'));
+    return;
+  }
+  $('detail-title').textContent = job.title;
+  const progress = job.source_id !== 'user-document' && job.status === 'Working' ? job.progress : null;
+  const [title, copy] = stepInfo(job, progress);
+  const panel = element('section', undefined, 'current-step');
+  panel.append(element('strong', title), element('p', copy));
+  if (progress) {
+    const {section, sections, completed, chunks, saved} = progress;
+    const row = (label, value) => {
+      const line = element('div', undefined, 'detail-line');
+      line.append(element('span', label), element('strong', value));
+      panel.append(line);
+    };
+    row('Sections complete', `${completed} of ${sections}`);
+    panel.append(meter('Sections complete', completed, sections));
+    if (['direction','synthesis','finishing'].includes(progress.step)) {
+      row(`Section ${section} of ${sections}`, chunks ? `${saved} of ${chunks} chunks saved` : 'Heading only');
+      if (chunks) panel.append(meter('Body chunks saved', saved, chunks));
+    }
+  }
+  const facts = element('dl', undefined, 'job-facts');
+  const fact = (label, value) => facts.append(element('dt',label), element('dd',value));
+  fact('Status', job.status);
+  fact('Narration', narrationLabel(job));
+  fact('Attempt', job.attempts ? `${job.attempts} of 3` : 'Awaiting first start');
+  if (job.state === 'queued') fact('Priority',job.priority ? 'High' : 'Normal');
+  fact('Added', `${job.age} ago`);
+  fact(job.state === 'running' ? 'Last heartbeat' : 'Last update', `${job.heartbeat_age} ago`);
+  if (progress) fact('Last local save', progress.save_age ? `${progress.save_age} ago` : 'None yet');
+  if (job.lease_until && job.state === 'running') fact('Lease expires', new Date(job.lease_until).toLocaleString());
+  content.append(panel, facts);
+}
+function showDetails(job) {
+  selectedId = job.id;
+  renderDetails();
+  $('details').showModal();
+  $('details').scrollTop = 0;
+}
+$('detail-close').addEventListener('click', () => $('details').close());
+$('detail-refresh').addEventListener('click', () => refresh());
+$('details').addEventListener('close', () => {
+  const trigger = [...document.querySelectorAll('[data-details]')].find(node => node.dataset.details === selectedId);
+  (trigger || $('refresh')).focus({preventScroll:true});
+  selectedId = undefined;
+});
 function confirm(title, copy, action) {
   $('confirm-title').textContent = title; $('confirm-copy').textContent = copy;
   $('confirm-yes').textContent = action; $('confirm').returnValue = 'cancel'; $('confirm').showModal();
@@ -46,6 +127,10 @@ async function jobAction(job, action) {
 }
 function actions(job) {
   const node = element('div', undefined, 'book-actions');
+  const details = button('View details', () => showDetails(job));
+  details.dataset.details = job.id;
+  details.setAttribute('aria-haspopup','dialog');
+  node.append(details);
   if (job.source_id === 'user-document') return node;
   if (job.state === 'queued') node.append(button(job.priority ? '↓ Normal priority' : '↑ Move up next', () => jobAction(job, job.priority ? 'normal' : 'high')));
   if (['queued','running'].includes(job.state)) node.append(button('Cancel', () => jobAction(job, 'cancel'), 'secondary cancel'));
@@ -71,7 +156,17 @@ function render() {
     const owl = element('div', '🦉', 'owl'); owl.setAttribute('aria-hidden','true'); top.append(badge, owl);
     const [percent, label, note] = stage(job); const progress = element('div', undefined, 'progress'); progress.append(element('span', undefined, `p${percent}`)); progress.setAttribute('role','progressbar'); progress.setAttribute('aria-valuenow',percent); progress.setAttribute('aria-valuemin','0'); progress.setAttribute('aria-valuemax','100'); progress.setAttribute('aria-label','Audio creation milestone');
     const metadata = element('div', undefined, 'book-meta'); metadata.append(element('span',narrationLabel(job)), element('span',`Attempt ${job.attempts}`), element('span', working ? `Heartbeat ${job.heartbeat_age} ago` : `Added ${job.age} ago`));
-    card.append(top, element('h3',job.title), element('p',job.author,'author'), element('div', label, 'stage'), progress, element('div',job.status.startsWith('Stuck') ? 'Lease expired. The consumer can reclaim this job.' : `${note} · ${percent}% milestone`, 'stage-note'), metadata, actions(job));
+    card.append(top, element('h3',job.title), element('p',job.author,'author'));
+    if (working && job.progress && job.source_id !== 'user-document') {
+      const {section, sections, completed, chunks, saved, step} = job.progress;
+      const sectionActive = ['synthesis','direction','finishing'].includes(step) && chunks > 0;
+      card.append(element('div',stepInfo(job, job.progress)[0],'stage'),
+        sectionActive ? meter('Body chunks saved', saved, chunks) : meter('Sections complete', completed, sections),
+        element('div', sectionActive ? `Section ${section} of ${sections} · ${saved} of ${chunks} chunks saved` : `${completed} of ${sections} sections complete`, 'stage-note'));
+    } else {
+      card.append(element('div', label, 'stage'), progress, element('div',job.status.startsWith('Stuck') ? 'Lease expired. The consumer can reclaim this job.' : `${note} · ${percent}% milestone`, 'stage-note'));
+    }
+    card.append(metadata, actions(job));
     $('active').append(card);
   }
   if (!active.length) $('active').append(element('div','All quiet on the workbench. Read a new book to add its audiobook to the queue.','empty'));
@@ -82,6 +177,7 @@ function render() {
   }
   if (!recent.length) $('recent').append(element('div','Your finished books will appear here.','empty'));
   $('log').textContent = snapshot.log;
+  if ($('details').open) renderDetails();
   $('refresh').disabled = busy || refreshing;
 }
 async function refresh(clearError = true) {
@@ -89,7 +185,10 @@ async function refresh(clearError = true) {
   refreshing = true; $('refresh').disabled = true;
   try { snapshot = await api('/api/status'); render(); $('updated').textContent = `Updated ${new Date().toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'})}`; if (clearError) $('error').hidden = true; }
   catch(error) { $('error').textContent = error.message; $('error').hidden = false; $('updated').textContent = 'Connection needs attention'; }
-  finally { refreshing = false; $('refresh').disabled = busy; }
+  finally {
+    refreshing = false; $('refresh').disabled = busy;
+    $('detail-update').textContent = $('error').hidden ? `${$('updated').textContent} · Auto-refresh every 15s` : 'Refresh failed · Showing last known status';
+  }
 }
 $('refresh').addEventListener('click', () => refresh());
 $('consumer-action').addEventListener('click', async () => {

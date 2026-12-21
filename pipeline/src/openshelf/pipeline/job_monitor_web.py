@@ -87,7 +87,8 @@ class DashboardServer(ThreadingHTTPServer):
         process = monitor.find_consumer(self.root)
         def row(job):
             return {**asdict(job), "status": job.status(), "age": monitor.age(job.created_at),
-                    "heartbeat_age": monitor.age(job.updated_at)}
+                    "heartbeat_age": monitor.age(job.updated_at),
+                    "progress": monitor.local_progress(self.root, job) if process else None}
         return {"active": [row(job) for job in active], "recent": [row(job) for job in recent],
                 "consumer": {"running": process is not None, "pid": process.pid if process else None},
                 "log": redact(monitor.log_tail(self.root, lines=70), self.root),

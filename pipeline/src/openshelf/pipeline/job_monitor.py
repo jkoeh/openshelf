@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import urllib.error
@@ -194,6 +195,88 @@ def latest_log(root: Path = PROJECT_ROOT) -> Path | None:
              *root.glob("audio/consumer-production-*.out.log"),
              *root.glob("audio/consumer-production-*.err.log")]
     return max(files, key=lambda path: (path.stat().st_mtime, path.stat().st_size > 0)) if files else None
+
+
+_BUILD = re.compile(
+    r"^R2 prefix: +books/([a-zA-Z0-9_-]+)/([a-zA-Z0-9_-]+)/audio/"
+    r"(qwen3-serena|kokoro-af-heart|chatterbox-af-heart)/builds/([0-9a-f]{16})/$", re.M)
+_SECTION = re.compile(r"^  \[ *(\d{1,6})/(\d{1,6})\] .* \((\d{1,6}) body chunks\)$", re.M)
+
+
+def local_progress(root: Path, job: MonitoredJob) -> dict | None:
+    """Join the current consumer's section markers to local, resumable saves."""
+    if job.source_id == "user-document" or job.status() != "Working" or job.stage != "synthesis":
+        return None
+    try:
+        log = latest_log(root)
+        if not log:
+            return None
+        with log.open("rb") as stream:
+            stream.seek(max(0, stream.seek(0, 2) - 4 * 1024 * 1024))
+            text = stream.read(4 * 1024 * 1024).decode("utf-8", "replace").replace("\r\n", "\n")
+        # A retry uses the same id. Only consider output after the last claim.
+        _, marker, run = ("\n" + text).rpartition("\nProcessing ")
+        identity, _, run = run.partition("\n")
+        if not marker or identity != f"{job.source_id} ({job.id})":
+            return None
+        match = _BUILD.search(run)
+        if not match:
+            return None
+        author, title, rendition, build = match.groups()
+        if job.rendition and job.rendition != rendition:
+            return None
+        audio = (root / "audio").resolve()
+        directory = audio / author / title / "audio" / rendition / "builds" / build
+        if directory.resolve() != directory or not directory.is_dir():
+            return None
+        section = None
+        for section in _SECTION.finditer(run, match.end()):
+            pass
+        if not section:
+            return None
+        number, total, chunks = map(int, section.groups())
+        if not 1 <= number <= total:
+            return None
+        tail = run[section.end():]
+        saved = {}
+        for file in directory.glob("section-*.complete.json"):
+            receipt = re.fullmatch(r"section-(\d{2,6})\.complete\.json", file.name)
+            if receipt and 1 <= (index := int(receipt[1])) <= total and not file.is_symlink():
+                stat = file.stat()
+                if stat.st_size:
+                    saved[index] = stat.st_mtime
+        checkpoints = directory / f"section-{number:02d}.checkpoints"
+        pairs = {}
+        if checkpoints.resolve() == checkpoints and checkpoints.is_dir():
+            for file in checkpoints.glob("chunk-*.json"):
+                chunk = re.fullmatch(r"chunk-(\d{4,6})\.json", file.name)
+                if not chunk or (index := int(chunk[1])) >= chunks:
+                    continue
+                wav = file.with_suffix(".wav")
+                if file.is_symlink() or wav.is_symlink() or not wav.is_file():
+                    continue
+                stat = file.stat()
+                if stat.st_size and wav.stat().st_size:
+                    pairs[index] = stat.st_mtime
+        last = max((*saved.values(), *pairs.values()), default=None)
+        if "\nUpload complete." in tail:
+            step = "verification"
+        elif "\nUploading to R2 ..." in tail:
+            step = "upload"
+        elif len(saved) == total:
+            step = "packaging"
+        elif number in saved or (chunks and len(pairs) == chunks):
+            step = "finishing"
+        elif "    synthesizing + aligning ..." in tail:
+            step = "synthesis"
+        else:
+            step = "direction"
+        return {"step": step, "section": number, "sections": total,
+                "completed": len(saved), "chunks": chunks, "saved": len(pairs),
+                "save_age": age(datetime.fromtimestamp(last, timezone.utc).isoformat()) if last else None}
+    except (OSError, RuntimeError, ValueError, OverflowError):
+        # Concurrent writes, cleanup or a rotated log must never block queue controls.
+        return None
 
 
 def log_tail(root: Path = PROJECT_ROOT, lines: int = 24) -> str:

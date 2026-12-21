@@ -192,6 +192,18 @@ tail. Active and recent jobs use the same narrator labels. Standard Mandarin
 uses Qwen3 · Serena, standard English uses Kokoro · Heart, and expressive
 English uses Chatterbox · Expressive. Studio shows Standard for account
 documents and for standard jobs with missing or unknown rendition data.
+
+Choose **View details** in the queue or history for the current step, attempt,
+queue timing, lease status and any reported failure code. The view follows the
+same job on each refresh, including completion. During local catalog generation
+the latest consumer log identifies the job, build and section. Studio counts
+section completion receipts and saved body chunks (paired WAV and JSON files
+after narration and alignment). A section can still require encoding and
+validation after its last chunk. The last local save can predate a resumed
+attempt. The heartbeat reports lease activity independently of audio progress.
+If the run cannot be matched, Studio shows only the available queue information.
+Account documents always omit local detail. No new cloud telemetry is sent.
+
 An expired running lease is labeled stuck; a long but heartbeating job is
 still working. Only a queued job may be set high/normal priority. Cancel asks
 for confirmation, revokes its Worker lease, and the PC stops a running child at

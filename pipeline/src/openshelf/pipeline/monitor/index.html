@@ -13,4 +13,10 @@
 <footer><span><span class="local-dot"></span> Private to this computer</span><button id="close" class="text-button">Close monitor</button></footer>
 </main>
 <dialog id="confirm"><form method="dialog"><div class="eyebrow">ONE QUICK CHECK</div><h2 id="confirm-title"></h2><p id="confirm-copy"></p><div class="dialog-actions"><button value="cancel" class="secondary">Keep it as is</button><button id="confirm-yes" value="ok">Confirm</button></div></form></dialog>
+<dialog id="details" aria-labelledby="detail-title">
+  <div class="detail-header"><span class="eyebrow">GENERATION DETAILS</span><button id="detail-close" class="secondary" autofocus>Close</button></div>
+  <h2 id="detail-title"></h2>
+  <div id="detail-content"></div>
+  <div class="detail-footer"><span id="detail-update" role="status"></span><button id="detail-refresh" class="secondary">Refresh</button></div>
+</dialog>
 </body></html>

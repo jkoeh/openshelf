@@ -79,6 +79,48 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual([item["rendition"] for item in snapshot["active"]], ["qwen3-serena", None, None])
         self.assertEqual(snapshot["recent"][0]["rendition"], "kokoro-af-heart")
 
+    def test_active_local_progress_follows_only_the_current_catalog_run(self):
+        current = job(state="running", stage="synthesis", attempts=1,
+                      rendition="qwen3-serena", lease_until="2099-01-01T00:00:00Z")
+        running = monitor.MonitoredJob.from_api(current)
+        self.api.list_jobs.return_value = ([running], [])
+        log = self.root / "audio" / "consumer-production-test.log"
+        prefix = "author/title/audio/qwen3-serena/builds/1234567890abcdef"
+        directory = log.parent / prefix
+        saves = directory / "section-02.checkpoints"
+        saves.mkdir(parents=True)
+        (directory / "section-01.complete.json").write_text("{}")
+        for name in ["heading.json", "heading.wav", "chunk-0000.json", "chunk-0000.wav",
+                     "chunk-0001.wav", "chunk-0002.json", "chunk-0010.json", "chunk-0010.wav"]:
+            (saves / name).write_text("never send checkpoint content")
+        claim = f"Processing {running.source_id} ({running.id})\n"
+        output = (f"{claim}R2 prefix:   books/{prefix}/\n"
+                  "  [ 1/3] Heading (0 body chunks)\n  [ 2/3] Chapter (4 body chunks)\n"
+                  "    synthesizing + aligning ... ")
+        log.write_text(output)
+        self.assertIsNone(json.loads(self.request()[1])["active"][0]["progress"])
+        with patch.object(monitor, "find_consumer", return_value=SimpleNamespace(pid=123)):
+            body = self.request()[1]
+            progress = json.loads(body)["active"][0]["progress"]
+            self.assertNotIn(b"never send", body)
+            self.assertIsNotNone(progress.pop("save_age"))
+            self.assertEqual(progress, dict(step="synthesis", section=2, sections=3,
+                                            saved=1, completed=1, chunks=4))
+        for key, value in [("source_id", "user-document"), ("source_id", "gutenberg:12"),
+                           ("id", "another"), ("state", "failed"), ("stage", "download"),
+                           ("lease_until", None), ("rendition", "kokoro-af-heart")]:
+            with self.subTest(key=key):
+                other = monitor.MonitoredJob.from_api({**current, key: value})
+                self.assertIsNone(monitor.local_progress(self.root, other))
+        for suffix, step in [("\nUploading to R2 ...", "upload"),
+                             ("\nUpload complete.", "verification")]:
+            log.write_text(output + suffix)
+            self.assertEqual(monitor.local_progress(self.root, running)["step"], step)
+        for invalid in [output + "\n" + claim, output.replace("author/", "../"),
+                        output.replace("[ 2/3]", "[ 4/3]"), output.replace("R2 prefix:", "Local:")]:
+            log.write_text(invalid)
+            self.assertIsNone(monitor.local_progress(self.root, running))
+
     def test_static_assets_are_allowlisted_and_framing_blocked(self):
         for path in ("/", "/dashboard.js", "/dashboard.css"):
             status, body, headers = self.request(path, **{"X-Monitor-Token": ""})

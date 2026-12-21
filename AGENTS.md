@@ -144,7 +144,8 @@ flowchart LR
     W_AUDIO --> C4
 
     subgraph PC[Owner PC — outbound consumer]
-        J_MON[Windows Studio · embedded local dashboard<br/>owns server + consumer process tree<br/>priority + cancel + retry + consumer status]
+        J_MON[Windows Studio · embedded local dashboard<br/>owns server + consumer process tree<br/>queue controls + live job details]
+        J_PROGRESS[Local catalog generation log and section checkpoints] --> J_MON
         J_IMPORT[Bulk Gutenberg / Standard Ebooks / Wikisource API<br/>verify identity, rights, language, order + provenance] --> R_SOURCE
         J_IMPORT --> R_JOBS
         J1[Poll + lease job] --> J2[Cached exact EPUB or approved source access]
@@ -269,6 +270,10 @@ Notes:
   plus the local consumer process and log. Queue and history display the
   catalog rendition selected for publication. Redacted account documents
   and standard jobs without a known rendition show a generic Standard label.
+  View details follows a job from the queue into history. For a matching
+  local catalog build, Studio shows section and saved chunk counts alongside
+  the last local save and the separate Worker heartbeat. Account uploads
+  have queue status only. This view never changes or starts generation.
   Queued jobs have normal or high
   priority; claim takes high-priority queued jobs first and preserves FIFO within
   each level. Priority changes do not preempt a running job or bypass start and

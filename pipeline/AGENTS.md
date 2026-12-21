@@ -121,6 +121,12 @@ under `pipeline/src/openshelf/pipeline/engines/`.
   Studio uses the Worker's target rendition for both active and recent
   catalog jobs. Account imports omit the rendition. Missing rendition data
   from older Workers must never imply an English voice.
+  Studio refreshes open job details with the queue. Local progress is
+  best-effort for working catalog jobs only. Match the latest consumer run
+  by source and job ID, confine lookups to its catalog build under audio/,
+  and return only counts, step and save age. Ignore incomplete checkpoint
+  pairs, expired leases, ambiguous runs and missing files. Never read book
+  text or expose build paths in the progress data.
   The native host supplies the random authentication header only to requests
   for this server's local API. Embedded mode does not put tokens in URLs or
   browser storage; refresh and navigation continue to work. The isolated WebView
