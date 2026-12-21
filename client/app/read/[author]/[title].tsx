@@ -11,13 +11,15 @@ import SettingsPanel from "../../../components/SettingsPanel";
 import { useSyncEngine } from "../../../hooks/useSyncEngine";
 import { useTheme } from "../../../hooks/useTheme";
 import { useUploadedBookGate } from "../../../hooks/useUploadedBookGate";
-import { ApiError, audioUrl, fetchBook, fetchBookBuilds, fetchSection } from "../../../lib/api";
+import { ApiError, audioUrl, fetchBook, fetchBookBuilds, fetchPublishedEpub, fetchSection } from "../../../lib/api";
 import {
   nextAutoplaySectionAfterFinish,
   shouldPlayPendingSection,
 } from "../../../lib/chapter-autoplay";
 import { sectionDisplayTitle } from "../../../lib/format";
 import { selectRendition } from "../../../lib/renditions";
+import { sourceDocumentTiming } from "../../../lib/source-document-timing";
+import { parseSourceEpub, type SourceSection } from "../../../lib/source-epub";
 import {
   getSavedFontSize,
   getSavedPlaybackRate,
@@ -94,6 +96,7 @@ function BookReader({
   const [buildSelection, setBuildSelection] = useState<BookBuildsResponse | null>(null);
   const [buildSelectionLoaded, setBuildSelectionLoaded] = useState(false);
   const [chapterData, setChapterData] = useState<SectionResponse | null>(null);
+  const [documentSections, setDocumentSections] = useState<SourceSection[]>([]);
   const [pinnedBuild, setPinnedBuild] = useState<{
     section: number;
     rendition: string;
@@ -148,6 +151,18 @@ function BookReader({
   const currentChapter =
     chapterOverride ?? progress?.section ?? (Number.parseInt(sectionParam ?? "", 10) || 1);
   const resumeTime = uploaded ? progress?.audioTime : Number.parseFloat(timeParam ?? "");
+  const formatted = useMemo(() => {
+    if (!documentSections.length || !chapterData || chapterData.sequence !== currentChapter) return;
+    // Credits are generated for the audio build and have no matching EPUB spine item.
+    const narratedChapters = activeChapters.filter(({ section_type }) =>
+      section_type !== "opening_credits" && section_type !== "closing_credits");
+    if (narratedChapters.length !== documentSections.length) return;
+    const index = narratedChapters.findIndex(({ sequence }) => sequence === currentChapter);
+    const section = documentSections[index];
+    if (!section?.document) return;
+    const timing = sourceDocumentTiming(section, chapterData);
+    return timing ? { section, timing } : undefined;
+  }, [activeChapters, chapterData, currentChapter, documentSections]);
 
   const audioSrc =
     !accessDenied && author && title && pinnedBuild?.section === currentChapter
@@ -209,6 +224,7 @@ function BookReader({
     if (Platform.OS !== "web" || (uploaded && !audioSrc)) return;
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+      if (e.target instanceof HTMLElement && e.target.closest('[role="region"][tabindex="0"]')) return;
       if (e.key === " ") {
         e.preventDefault();
         if (status.playing) player.pause();
@@ -322,6 +338,21 @@ function BookReader({
 
     return () => controller.abort();
   }, [author, title, uploaded, credentials]);
+
+  useEffect(() => {
+    if (!uploaded || !manifest || accessDenied) return;
+    const controller = new AbortController();
+    fetchPublishedEpub(author, title, controller.signal, credentials)
+      .then((bytes) => {
+        if (controller.signal.aborted) return;
+        const sections = parseSourceEpub(bytes);
+        if (sections.every((section) => section.document)) setDocumentSections(sections);
+      })
+      .catch(() => {
+        // The pinned section response remains available if EPUB layout cannot be loaded.
+      });
+    return () => controller.abort();
+  }, [author, title, uploaded, manifest, accessDenied, credentials]);
 
   useEffect(() => {
     if (!author || !title) return;
@@ -598,7 +629,8 @@ function BookReader({
           words={sync.words}
           activeWordIndex={sync.activeWordIndex}
           activeChunkIndex={sync.activeChunkIndex}
-          onWordPress={handleWordPress}
+          onWordPress={syncEnabled ? handleWordPress : undefined}
+          formatted={formatted}
         />
       ) : null}
 

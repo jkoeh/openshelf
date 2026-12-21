@@ -571,6 +571,9 @@ def process_job(api: JobAPI, job: dict, *, download_root: Path, audio_root: Path
         env["OPENSHELF_API_BASE"] = api.base
         env["OPENSHELF_PC_TOKEN"] = api.token
         env["OPENSHELF_REQUIRE_COMPLETE_AUDIO"] = "1"
+        if os.name == "nt":
+            # Avoid a native Arrow allocator crash in WhisperX's pandas string arrays.
+            env.setdefault("ARROW_DEFAULT_MEMORY_POOL", "system")
         env["PYTHONPATH"] = str(PROJECT_ROOT / "pipeline" / "src") + os.pathsep + env.get("PYTHONPATH", "")
         if mode == "expressive":
             env["LLM_PROVIDER"] = "openai"
@@ -653,6 +656,61 @@ def terminate_child_tree(child) -> None:
     child.wait(timeout=20)
 
 
+def _convert_pdf(api, job, original, pending, metadata, audio_root):
+    """Keep renewal and pause responsive while the isolated child waits for the operator."""
+    from openshelf.pipeline import pdf_review
+    from openshelf.pipeline.owner_documents import InvalidOwnerDocument
+
+    review = os.getenv("OPENSHELF_PDF_REVIEW", "off") if job.get("pdf_review") is True else "off"
+    if review not in {"always", "auto", "off"}:
+        raise ValueError("invalid PDF review mode")
+    route = f"/internal/generation-jobs/{job['id']}"
+    lease = {"lease_token": job["lease_token"]}
+    api.post(route + "/progress", {**lease, "stage": "parse"})
+    session = pdf_review.start(audio_root if audio_root is not None else pending.parent)
+    try:
+        command = [str(pdf_review.interpreter()), "-B", "-m", "openshelf.pipeline.pdf_conversion",
+                   str(original.resolve()), str(pending.resolve()), str(session.resolve()), review]
+        child = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, cwd=PROJECT_ROOT, env=pdf_review.environment())
+        try:
+            payload = json.dumps(metadata).encode()
+            started = renewed = time.monotonic()
+            stage = "preflight"
+            while True:
+                if audio_root is not None:
+                    pause_point(audio_root)
+                now = time.monotonic()
+                if now - renewed >= 30:
+                    api.post(route + "/heartbeat", lease)
+                    renewed = time.monotonic()
+                if review != "off":
+                    (session / "alive").touch()
+                current = pdf_review.read_json(session / "stage")
+                if current != stage:
+                    stage, started = current, now
+                if now - started > pdf_review.STAGES[stage][1]:
+                    if stage == "review":
+                        raise PauseRequested
+                    raise InvalidOwnerDocument("PDF stage timed out")
+                try:
+                    child.communicate(payload, timeout=1)
+                    break
+                except subprocess.TimeoutExpired:
+                    payload = None
+        except BaseException:
+            if child.poll() is None:
+                terminate_child_tree(child)
+            raise
+        if child.returncode:
+            raise InvalidOwnerDocument("PDF conversion failed")
+        if audio_root is not None:
+            pause_point(audio_root)
+        api.post(route + "/heartbeat", lease)
+    finally:
+        pdf_review.finish(session)
+
+
 def prepare_owner_epub(api: JobAPI, job: dict, epub: Path, *, visibility: str | None = None,
                        audio_root: Path | None = None) -> bytes:
     """Extract in a bounded subprocess so parsers cannot stall the consumer lease."""
@@ -669,7 +727,6 @@ def prepare_owner_epub(api: JobAPI, job: dict, epub: Path, *, visibility: str | 
     epub.parent.mkdir(parents=True, exist_ok=True)
     original = epub.with_suffix(".original")
     pending = epub.with_suffix(".pending.epub")
-    original.write_bytes(data)
     metadata = {"format": proof["format"], "source_id": job["source_id"], "title": job["title"],
                 "author": job["author"], "language": normalize_language(job.get("language", "en")),
                 "sha256": proof["sha256"]}
@@ -685,6 +742,11 @@ def prepare_owner_epub(api: JobAPI, job: dict, epub: Path, *, visibility: str | 
         env["PYTHON_DOTENV_DISABLED"] = "1"
     env["PYTHONPATH"] = str(PROJECT_ROOT / "pipeline" / "src") + os.pathsep + env.get("PYTHONPATH", "")
     try:
+        original.write_bytes(data)
+        if proof["format"] == "pdf":
+            _convert_pdf(api, job, original, pending, metadata, audio_root)
+            pending.replace(epub)
+            return data
         api.post(route, {"lease_token": job["lease_token"]})
         child = subprocess.Popen([sys.executable, "-m", "openshelf.pipeline.owner_documents", str(original), str(pending)],
                                  stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env,
@@ -853,7 +915,7 @@ def consume(api, args, mandarin_python, english_python, documents_ready, english
             job = api.post("/internal/generation-jobs/claim", {
                 "expressive": bool(OPENAI_API_KEY), "mandarin": bool(mandarin_python),
                 "documents": documents_ready, "user_documents": documents_ready,
-                "articles": documents_ready, "english": english_ready})["job"]
+                "articles": documents_ready, "pdf_layout": documents_ready, "english": english_ready})["job"]
             if job:
                 source_label = "account document" if (job.get("provenance") or {}).get("user_upload") else job["source_id"]
                 print(f"Processing {source_label} ({job['id']})", flush=True)

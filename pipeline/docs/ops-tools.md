@@ -294,6 +294,27 @@ API with the updated consumer. Retry keeps the original build ID and still
 performs all rights, archive, and nonempty-text checks.
 The Read now source reader does not require a running consumer or successful audio preflight.
 
+### Review a PDF in Studio
+
+Studio shows the local PDF conversion stage and offers a review when the
+converted reading copy is ready. Select **Review PDF** to compare the rendered
+original with the converted text page by page. The chapter outline links to
+source pages. Review counts show the detected chapters, tables, excluded blocks
+such as page furniture, and uncertain blocks. **First uncertain page** takes you
+to the first page flagged for review.
+
+Use **Edit block** to correct a block's role or the text of a chapter or heading.
+Changes apply to the pending review and follow you as you navigate its pages.
+**Approve for narration** sends the reviewed structure to the local converter
+before narration starts. Closing the preview leaves it available while the
+review is pending. Studio clears its preview and edits once the converter
+finishes or replaces that review.
+
+The preview uses the same authenticated loopback boundary as Studio controls.
+It obtains only the current review, individual structured pages and raster PNGs
+by review ID and page number. It displays extracted text without evaluating PDF
+or EPUB markup and keeps review content out of the queue and consumer log.
+
 **Modules:** `src/openshelf/pipeline/ops/*`
 **Command:** `openshelf-pipeline ops ...`
 **Installed command:** `openshelf-pipeline`

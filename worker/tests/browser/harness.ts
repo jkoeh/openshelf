@@ -101,7 +101,7 @@ export async function startHarness() {
       if (!response.ok) throw new Error(`Cache upload: ${response.status} ${await response.text()}`);
     },
     async claim(mandarin = false, documents = false, user_documents = false, articles = false): Promise<ClaimedJob | null> {
-      const response = await api("/internal/generation-jobs/claim", { mandarin, expressive: false, documents, user_documents, articles }, pcToken) as { job: ClaimedJob | null };
+      const response = await api("/internal/generation-jobs/claim", { mandarin, expressive: false, documents, user_documents, articles, pdf_layout: true }, pcToken) as { job: ClaimedJob | null };
       return response.job;
     },
     async fail(job: ClaimedJob) {

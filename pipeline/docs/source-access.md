@@ -7,12 +7,14 @@ the owner document form. Legacy `.doc`, scanned/image-only or encrypted PDFs,
 and arbitrary binary files fail explicitly; OCR is not provided. Inputs are
 bounded to 16 MiB, 2 million extracted characters, 1,000 PDF pages, and DOCX
 ZIP limits of 5,000 entries/64 MiB expanded. The main DOCX XML is capped at
-16 MiB and 200,000 elements before narration. Extraction retains PDF page order,
-DOCX paragraph/table order, and TXT paragraph order; layout, images and footnotes
-are not narration content.
+16 MiB and 200,000 elements before narration. PDF extraction restores reading
+order and real chapters, retaining formatting in the reader. DOCX preserves
+paragraph and table order. TXT preserves paragraph order. Images, repeated
+furniture and footnotes are excluded from speech.
 PDF decompression streams are capped at 16 MiB and content parsing has an
-operation budget; all document conversion runs in a 60-second subprocess after
-a lease renewal. Timed-out extraction stops its complete process tree.
+operation budget. [PDF processing](pdf-processing.md) separates PDF preflight,
+layout, local role review and optional operator approval. Other conversions
+run in a 60-second subprocess after lease renewal. Timeouts stop the process tree.
 Owners choose English or Mandarin and must explicitly
 confirm distribution rights and that the finished audiobook and annotated EPUB
 will be public. This is operator authorization, never a claim of U.S. public domain.
@@ -59,6 +61,7 @@ records private-use permission or explicit public-distribution permission in
 the EPUB as appropriate. Fixed local Kokoro or Qwen synthesis and WhisperX
 produce the normal section artifacts without an LLM client. Legacy catalog
 refresh does not run. Studio shows a generic operational entry for these jobs.
+Only owner-authorized PDF preview can show content in a separate local view.
 
 ## Private web articles
 

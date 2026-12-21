@@ -3,12 +3,12 @@ import { expect, type Page, test } from "@playwright/test";
 
 const origin = "http://127.0.0.1:31941";
 
-async function openStudio(page: Page, jobs: () => object) {
+async function openStudio(page: Page, jobs: () => object, pdf = () => ({})) {
 	const assets = join(
 		__dirname,
 		"../../../pipeline/src/openshelf/pipeline/monitor",
 	);
-	for (const name of ["index.html", "dashboard.js", "dashboard.css"]) {
+	for (const name of ["index.html", "dashboard.js", "dashboard.css", "pdf-review.js"]) {
 		await page.route(`${origin}/${name}`, (route) =>
 			route.fulfill({ path: join(assets, name) }),
 		);
@@ -17,6 +17,9 @@ async function openStudio(page: Page, jobs: () => object) {
 		route.fulfill({
 			json: { consumer: { running: true, pid: 123 }, log: "", ...jobs() },
 		}),
+	);
+	await page.route(`${origin}/api/pdf-review`, (route) =>
+		route.fulfill({ json: pdf() }),
 	);
 	await page.goto(`${origin}/index.html`);
 }
@@ -237,4 +240,170 @@ test("Studio follows the selected generation across saves, stale data and histor
 	);
 	await dialog.getByRole("button", { name: "Close" }).click();
 	await expect(dialog).not.toBeVisible();
+});
+
+const reviewFixture = {
+	id: "b5c8faca-8397-4638-bb68-dfdc3841fb08",
+	title: "Water and light <img src=external>",
+	language: "en",
+	pages: 2,
+	chapters: [{ id: "chapter-one", page: 1, text: "Water and light" }],
+	tables: 1,
+	removed: 3,
+	uncertain: 1,
+	first_uncertain: 2,
+	engine: "docling",
+	reviewer: "layout-only",
+};
+
+async function servePdfPages(page: Page, id: string) {
+	const prefix = `${origin}/api/pdf-review/${id}/pages`;
+	const png = Buffer.from(
+		"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aWmQAAAAASUVORK5CYII=",
+		"base64",
+	);
+	let firstPageAttempts = 0;
+	await page.route(`${prefix}/*.png`, (route) => {
+		if (route.request().url().endsWith("/1.png") && firstPageAttempts++ === 0) {
+			return route.fulfill({ status: 404 });
+		}
+		return route.fulfill({ contentType: "image/png", body: png });
+	});
+	await page.route(`${prefix}/1`, (route) =>
+		route.fulfill({
+			json: {
+				page: 1,
+				blocks: [
+					{ id: "chapter-one", page: 1, role: "chapter", text: "Water and light" },
+					{
+						id: "paragraph",
+						page: 1,
+						role: "paragraph",
+						text: "🌊 A current",
+						spans: [{ start: 4, end: 11, style: "em" }],
+					},
+				],
+			},
+		}),
+	);
+	await page.route(`${prefix}/2`, (route) =>
+		route.fulfill({
+			json: {
+				page: 2,
+				blocks: [
+					{ id: "heading-two", page: 2, role: "heading", text: "Tides", uncertain: true },
+					{
+						id: "table",
+						page: 2,
+						role: "table",
+						text: "Tide measurements",
+						columns: ["Tide", "Height"],
+						rows: [["High", "2.5 m"]],
+					},
+				],
+			},
+		}),
+	);
+}
+
+test("Studio compares PDF pages, preserves structure edits, and requires approval", async ({
+	page,
+}) => {
+	let conversion: object = { progress: "Finding page structure" };
+	const approvals: object[] = [];
+	await servePdfPages(page, reviewFixture.id);
+	await page.route(`${origin}/api/pdf-review/approve`, (route) => {
+		approvals.push(route.request().postDataJSON());
+		if (approvals.length === 1) {
+			return route.fulfill({
+				status: 503,
+				json: { error: "Could not save the PDF review. Try again." },
+			});
+		}
+		return route.fulfill({ json: { ok: true } });
+	});
+	await openStudio(page, () => ({ active: [], recent: [] }), () => conversion);
+	await expect(page.getByText("Finding page structure")).toBeVisible();
+	conversion = { review: reviewFixture };
+	await page.getByRole("button", { name: "Refresh" }).click();
+	await page.getByRole("button", { name: "Review PDF" }).click();
+	const dialog = page.getByRole("dialog");
+	await expect(dialog.getByRole("heading", { name: reviewFixture.title })).toBeVisible();
+	await expect(dialog.getByText("3 blocks excluded")).toBeVisible();
+	await expect(dialog.getByText("1 table")).toBeVisible();
+	await expect(dialog.locator("em")).toHaveText("current");
+	const original = dialog.getByRole("img", { name: "Original PDF page 1" });
+	await expect(original).toBeVisible();
+	await expect(original).toHaveJSProperty("naturalWidth", 1);
+	const originalBounds = await dialog.getByRole("region", { name: "Original PDF" }).boundingBox();
+	const convertedBounds = await dialog.getByRole("region", { name: "Converted text" }).boundingBox();
+	expect(originalBounds!.x + originalBounds!.width).toBeLessThan(convertedBounds!.x);
+	await dialog.getByRole("button", { name: "First uncertain page" }).click();
+	await expect(dialog.getByText("Uncertain", { exact: true })).toBeVisible();
+	await expect(dialog.getByRole("cell", { name: "2.5 m" })).toBeVisible();
+	await dialog.getByText("Edit block", { exact: true }).click();
+	await dialog.getByLabel("Block role").selectOption("chapter");
+	await dialog.getByLabel("Heading text").fill("");
+	await expect(dialog.getByRole("button", { name: "Approve for narration" })).toBeDisabled();
+	await dialog.getByLabel("Heading text").fill("Chapter two <script>");
+	await expect(dialog.getByRole("heading", { name: "Chapter two <script>" })).toBeVisible();
+	await dialog.getByText("Chapter outline").click();
+	await dialog.getByRole("button", { name: "Water and light Page 1" }).click();
+	await expect(dialog.getByRole("heading", { name: "Water and light", exact: true })).toBeVisible();
+	await dialog.getByLabel("Page", { exact: true }).fill("2");
+	await dialog.getByRole("button", { name: "Go", exact: true }).click();
+	await expect(dialog.getByRole("heading", { name: "Chapter two <script>" })).toBeVisible();
+	await expect(dialog.getByText("1 block changed")).toBeVisible();
+	const approve = dialog.getByRole("button", { name: "Approve for narration" });
+	const confirmation = page.getByRole("dialog", { name: "Approve this PDF for narration?" });
+	await approve.click();
+	await confirmation.getByRole("button", { name: "Keep it as is" }).click();
+	expect(approvals).toEqual([]);
+	await approve.click();
+	await confirmation.getByRole("button", { name: "Approve for narration" }).click();
+	await expect(dialog.getByRole("alert")).toHaveText("Could not save the PDF review. Try again.");
+	await expect(dialog.getByText("1 block changed")).toBeVisible();
+	await approve.click();
+	await confirmation.getByRole("button", { name: "Approve for narration" }).click();
+	await expect(page.getByText("PDF approved. Preparing narration.")).toBeVisible();
+	const approval = {
+		id: reviewFixture.id,
+		edits: [{ id: "heading-two", role: "chapter", text: "Chapter two <script>" }],
+	};
+	expect(approvals).toEqual([approval, approval]);
+	await expect(page.getByRole("button", { name: "Review PDF" })).toBeHidden();
+});
+
+test("Studio fits PDF comparison on mobile and clears edits when the review changes", async ({
+	page,
+}) => {
+	await page.setViewportSize({ width: 375, height: 655 });
+	const replacement = {
+		...reviewFixture,
+		id: "7a727acd-3281-484a-8feb-297592e3061c",
+		title: "Another PDF",
+	};
+	let review = reviewFixture;
+	await servePdfPages(page, reviewFixture.id);
+	await servePdfPages(page, replacement.id);
+	await openStudio(page, () => ({ active: [], recent: [] }), () => ({ review }));
+	await page.getByRole("button", { name: "Review PDF" }).click();
+	const dialog = page.getByRole("dialog");
+	await dialog.getByRole("button", { name: "Next page" }).click();
+	await dialog.getByText("Edit block", { exact: true }).click();
+	await dialog.getByLabel("Heading text").fill("Edited tides");
+	await expect(dialog.getByText("1 block changed")).toBeVisible();
+	expect(
+		await dialog.locator(".pdf-scroll").evaluate((el) => el.scrollWidth <= el.clientWidth),
+	).toBe(true);
+	const originalBounds = await dialog.getByRole("region", { name: "Original PDF" }).boundingBox();
+	const convertedBounds = await dialog.getByRole("region", { name: "Converted text" }).boundingBox();
+	expect(originalBounds!.y + originalBounds!.height).toBeLessThan(convertedBounds!.y);
+	review = replacement;
+	await expect(dialog).not.toBeVisible({ timeout: 7000 });
+	await page.getByRole("button", { name: "Review PDF" }).click();
+	await expect(dialog.getByRole("heading", { name: "Another PDF" })).toBeVisible();
+	await expect(dialog.getByLabel("Page", { exact: true })).toHaveValue("1");
+	await expect(dialog.getByText("Edited tides")).toHaveCount(0);
+	await expect(dialog.getByText("Review the reading copy before narration starts.")).toBeVisible();
 });

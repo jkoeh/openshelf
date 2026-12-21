@@ -1,13 +1,15 @@
-"""Bounded owner-authorized document extraction; no OCR or external fetches."""
+"""Bounded owner-authorized document extraction and EPUB construction."""
 
 import hashlib
 import io
 import re
 import tempfile
 import zipfile
+from collections import Counter
+from dataclasses import dataclass, field
+from datetime import datetime
 from html import escape
 from pathlib import Path
-from datetime import datetime
 from xml.etree import ElementTree as ET
 
 from openshelf.pipeline import article
@@ -15,7 +17,17 @@ from openshelf.pipeline.article_table import TableSpeech
 
 MAX_BYTES = 16 * 1024 * 1024
 MAX_TEXT = 2_000_000
+MAX_PDF_PAGES = 1000
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+_BLOCK_ROLES = frozenset({"chapter", "heading", "subheading", "paragraph", "quote", "list",
+                          "caption", "table", "footnote", "sidebar", "artifact"})
+_INLINE_STYLES = ("strong", "em", "mark")
+_ILLEGAL_XML_TEXT = re.compile(r"[\x00-\x08\x0B\x0C\x0E-\x1F\uD800-\uDFFF\uFFFE\uFFFF]")
+_BULLET_PREFIX = re.compile(r"^\s*(?:[•◦▪‣●○◆◇■□–—]|[-+*](?=\s))\s*")
+_ORDERED_PREFIX = re.compile(
+    r"^\s*(?:[（(]([0-9]+|[A-Za-z]|[IVXLCDMivxlcdm]+|[一二三四五六七八九十百]+)[）)]\s*"
+    r"|([0-9]+|[A-Za-z]|[IVXLCDMivxlcdm]+)[.)]\s+|([0-9]+|[一二三四五六七八九十百]+)[、．）]\s*)"
+)
 
 
 class InvalidOwnerDocument(ValueError):
@@ -47,99 +59,385 @@ def extract_text(data: bytes, format: str) -> list[tuple[str, str]]:
             raise InvalidOwnerDocument("TXT must use UTF-8 encoding") from exc
         return [("Text", _text(text))]
     if format == "pdf":
-        from pypdf import apply_configuration
-        try:
-            with apply_configuration(maximum_declared_stream_length=16*1024*1024,
-                    array_based_stream_maximum_output_length=16*1024*1024,
-                    zlib_maximum_output_length=16*1024*1024, lzw_maximum_output_length=16*1024*1024,
-                    run_length_maximum_output_length=16*1024*1024, brotli_maximum_output_length=16*1024*1024,
-                    stream_decoding_work_maximum_length=32*1024*1024,
-                    stream_parsing_work_maximum_count=500_000,
-                    page_tree_maximum_entries=1001, xform_maximum_invocations_per_extraction=100):
-                return _pdf_sections(data)
-        except InvalidOwnerDocument:
-            raise
-        except Exception as exc:
-            raise InvalidOwnerDocument("could not read PDF text within resource limits") from exc
+        return [("Document", _bounded_pdf_text(data))]
     if format == "docx":
-        try:
-            with zipfile.ZipFile(io.BytesIO(data)) as archive:
-                entries = archive.infolist()
-                if len(entries) > 5000 or sum(entry.file_size for entry in entries) > 64 * 1024 * 1024:
-                    raise InvalidOwnerDocument("DOCX archive exceeds limits")
-                if "word/document.xml" not in archive.namelist():
-                    raise InvalidOwnerDocument("file is not a DOCX document")
-                if archive.getinfo("word/document.xml").file_size > 16 * 1024 * 1024:
-                    raise InvalidOwnerDocument("DOCX main XML exceeds limits")
-                document = archive.read("word/document.xml")
-            declarations = document.replace(b"\0", b"").upper()
-            if b"<!DOCTYPE" in declarations or b"<!ENTITY" in declarations:
-                raise InvalidOwnerDocument("DOCX entities are unsupported")
-            root = ET.fromstring(document)
-            parts = []
-            visited = 0
-            text_size = 0
-            def visit(node):
-                nonlocal visited, text_size
-                visited += 1
-                if visited > 200_000:
-                    raise InvalidOwnerDocument("DOCX element count exceeds limits")
-                if node.tag == W + "p": parts.append("\n\n")
-                if node.tag == W + "t":
-                    text_size += len(node.text or "")
-                    if text_size > MAX_TEXT:
-                        raise InvalidOwnerDocument("document text exceeds limits")
-                    parts.append(node.text or "")
-                elif node.tag == W + "tab": parts.append("\t")
-                elif node.tag in {W + "br", W + "cr"}: parts.append("\n")
-                else:
-                    for child in node: visit(child)
-                if node.tag == W + "p": parts.append("\n\n")
-            visit(root)
-            paragraphs = [part for part in re.split(r"\n[ \t]*\n+", "".join(parts)) if part.strip()]
-            return [("Document", _text("\n\n".join(paragraphs)))]
-        except InvalidOwnerDocument:
-            raise
-        except (zipfile.BadZipFile, KeyError, ET.ParseError) as exc:
-            raise InvalidOwnerDocument("could not read DOCX text") from exc
+        text = "\n\n".join(block["text"] for block in _docx_blocks(data))
+        paragraphs = [part for part in re.split(r"\n[ \t]*\n+", text) if part.strip()]
+        return [("Document", _text("\n\n".join(paragraphs)))]
     raise InvalidOwnerDocument("supported formats are PDF, DOCX and UTF-8 TXT")
 
 
-def _pdf_sections(data):
+def _read_docx_root(data: bytes) -> ET.Element:
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            entries = archive.infolist()
+            if len(entries) > 5000 or sum(entry.file_size for entry in entries) > 64 * 1024 * 1024:
+                raise InvalidOwnerDocument("DOCX archive exceeds limits")
+            if "word/document.xml" not in archive.namelist():
+                raise InvalidOwnerDocument("file is not a DOCX document")
+            if archive.getinfo("word/document.xml").file_size > MAX_BYTES:
+                raise InvalidOwnerDocument("DOCX main XML exceeds limits")
+            document = archive.read("word/document.xml")
+        declarations = document.replace(b"\0", b"").upper()
+        if b"<!DOCTYPE" in declarations or b"<!ENTITY" in declarations:
+            raise InvalidOwnerDocument("DOCX entities are unsupported")
+        return ET.fromstring(document)
+    except (zipfile.BadZipFile, KeyError, ET.ParseError) as exc:
+        raise InvalidOwnerDocument("could not read DOCX text") from exc
+
+
+def _docx_role(paragraph: ET.Element) -> str:
+    style = paragraph.find(f"{W}pPr/{W}pStyle")
+    style_id = style.get(W + "val", "") if style is not None else ""
+    heading = re.fullmatch(r"heading\s*([1-9])", style_id, re.IGNORECASE)
+    if heading:
+        level = int(heading[1]) - 1
+    else:
+        outline = paragraph.find(f"{W}pPr/{W}outlineLvl")
+        level_value = outline.get(W + "val", "") if outline is not None else ""
+        if not re.fullmatch(r"[0-8]", level_value):
+            return "quote" if style_id.casefold() in {"quote", "intensequote"} else "paragraph"
+        level = int(level_value)
+    return ("chapter", "heading", "subheading")[min(level, 2)]
+
+
+def _docx_styles(run: ET.Element) -> tuple[str, ...]:
+    return tuple(
+        style for name, style in (("b", "strong"), ("i", "em"), ("highlight", "mark"))
+        if (setting := run.find(f"{W}rPr/{W}{name}")) is not None
+        and setting.get(W + "val", "on").casefold() not in {"0", "false", "off", "none"}
+    )
+
+
+def _docx_blocks(data: bytes) -> list[dict]:
+    root = _read_docx_root(data)
+    blocks: list[dict] = []
+    fragments: list[str] = []
+    spans: list[dict] = []
+    visited = size = offset = 0
+
+    def flush(role: str) -> None:
+        nonlocal offset
+        text = "".join(fragments)
+        if text.strip():
+            blocks.append({"role": role, "text": text, "spans": spans.copy()})
+        fragments.clear()
+        spans.clear()
+        offset = 0
+
+    def visit(node: ET.Element, role: str = "paragraph", styles: tuple[str, ...] = ()) -> None:
+        nonlocal visited, size, offset
+        visited += 1
+        if visited > 200_000:
+            raise InvalidOwnerDocument("DOCX element count exceeds limits")
+        if node.tag == W + "p":
+            flush(role)
+            paragraph_role = _docx_role(node)
+            for child in node:
+                visit(child, paragraph_role)
+            flush(paragraph_role)
+        elif node.tag in {W + "t", W + "tab", W + "cr", W + "br"}:
+            value = (node.text or "") if node.tag == W + "t" else "\t" if node.tag == W + "tab" else "\n"
+            size += len(value)
+            if size > MAX_TEXT:
+                raise InvalidOwnerDocument("document text exceeds limits")
+            if value:
+                fragments.append(value)
+                spans.extend({"start": offset, "end": offset + len(value), "style": style} for style in styles)
+                offset += len(value)
+        else:
+            if node.tag == W + "r":
+                styles = _docx_styles(node)
+            for child in node:
+                visit(child, role, styles)
+
+    try:
+        visit(root)
+    except RecursionError as exc:
+        raise InvalidOwnerDocument("DOCX nesting exceeds limits") from exc
+    flush("paragraph")
+    return blocks
+
+
+def validate_pdf_input(data: bytes) -> None:
+    """Apply the document size, pypdf, page count and plaintext limits."""
+    _bounded_pdf_text(data)
+
+
+def _bounded_pdf_text(data: bytes) -> str:
+    from pypdf import apply_configuration
+
+    if not data or len(data) > MAX_BYTES:
+        raise InvalidOwnerDocument("document must be between 1 byte and 16 MiB")
+    try:
+        with apply_configuration(
+            maximum_declared_stream_length=MAX_BYTES,
+            array_based_stream_maximum_output_length=MAX_BYTES,
+            zlib_maximum_output_length=MAX_BYTES,
+            lzw_maximum_output_length=MAX_BYTES,
+            run_length_maximum_output_length=MAX_BYTES,
+            brotli_maximum_output_length=MAX_BYTES,
+            stream_decoding_work_maximum_length=32 * 1024 * 1024,
+            stream_parsing_work_maximum_count=500_000,
+            page_tree_maximum_entries=MAX_PDF_PAGES + 1,
+            xform_maximum_invocations_per_extraction=100,
+        ):
+            return _pdf_text(data)
+    except InvalidOwnerDocument:
+        raise
+    except Exception as exc:
+        raise InvalidOwnerDocument("could not read PDF text within resource limits") from exc
+
+
+def _pdf_text(data: bytes) -> str:
     from pypdf import PdfReader
+
     reader = PdfReader(io.BytesIO(data))
     if reader.is_encrypted:
         raise InvalidOwnerDocument("encrypted PDFs are unsupported")
-    if len(reader.pages) > 1000:
+    if len(reader.pages) > MAX_PDF_PAGES:
         raise InvalidOwnerDocument("PDF exceeds 1,000 pages")
-    sections, size = [], 0
-    for index, page in enumerate(reader.pages):
+    paragraphs, size = [], 0
+    for page in reader.pages:
         contents = page.get_contents()
-        if contents is not None and len(contents.get_data()) > 16 * 1024 * 1024:
+        if contents is not None and len(contents.get_data()) > MAX_BYTES:
             raise InvalidOwnerDocument("PDF page content exceeds limits")
         text = page.extract_text() or ""
         size += len(text)
         if size > MAX_TEXT:
             raise InvalidOwnerDocument("document text exceeds limits")
-        if text.strip(): sections.append((f"Page {index + 1}", _text(text)))
-    if not sections:
-        raise InvalidOwnerDocument("PDF has no extractable text; scanned PDFs require OCR")
-    return sections
+        if text.strip():
+            paragraphs.append(_text(text))
+    return _text("\n\n".join(paragraphs))
 
 
 _PUBLIC_RIGHTS = "Owner authorized public distribution; public-domain status not asserted."
 _PRIVATE_RIGHTS = "Uploader authorized processing for personal use."
 
 
+def _pdf_blocks(document: dict) -> list[dict]:
+    if (not isinstance(document, dict) or type(document.get("pages")) is not int
+            or not 1 <= document["pages"] <= MAX_PDF_PAGES or not isinstance(document.get("engine"), str)
+            or not isinstance(document.get("blocks"), list) or len(document["blocks"]) > 50_000):
+        raise InvalidOwnerDocument("invalid PDF layout")
+    seen = set()
+    text_size = span_count = cell_count = 0
+    for block in document["blocks"]:
+        if (not isinstance(block, dict) or not isinstance(block.get("id"), str) or not block["id"]
+                or block["id"] in seen or not isinstance(block.get("role"), str)
+                or block["role"] not in _BLOCK_ROLES or type(block.get("page")) is not int
+                or not 1 <= block["page"] <= document["pages"] or type(block.get("uncertain")) is not bool):
+            raise InvalidOwnerDocument("invalid PDF layout block")
+        seen.add(block["id"])
+        text = block.get("text")
+        text_size += _layout_text_size(text)
+        spans = block.get("spans", [])
+        if not isinstance(spans, list):
+            raise InvalidOwnerDocument("invalid PDF inline formatting")
+        span_count += len(spans)
+        if span_count > 200_000 or any(
+            not isinstance(span, dict) or span.get("style") not in _INLINE_STYLES
+            or type(span.get("start")) is not int or type(span.get("end")) is not int
+            or not 0 <= span["start"] < span["end"] <= len(text)
+            for span in spans
+        ):
+            raise InvalidOwnerDocument("invalid PDF inline formatting")
+        if block["role"] == "table" and ("columns" in block or "rows" in block):
+            columns, rows = block.get("columns"), block.get("rows")
+            if (not isinstance(columns, list) or not 1 <= len(columns) <= 128
+                    or not isinstance(rows, list) or len(rows) > 1000
+                    or any(not isinstance(row, list) or len(row) != len(columns) for row in rows)):
+                raise InvalidOwnerDocument("invalid PDF table grid")
+            cell_count += len(columns) * (len(rows) + 1)
+            if cell_count > 100_000:
+                raise InvalidOwnerDocument("PDF table grid exceeds limits")
+            text_size += sum(_layout_text_size(cell) for row in [columns, *rows] for cell in row)
+        if text_size > MAX_TEXT:
+            raise InvalidOwnerDocument("document text exceeds limits")
+    return document["blocks"]
+
+
+def _layout_text_size(text: str) -> int:
+    if not isinstance(text, str) or _ILLEGAL_XML_TEXT.search(text):
+        raise InvalidOwnerDocument("invalid PDF layout text")
+    return len(text)
+
+
+@dataclass
+class _DocumentChapter:
+    heading: dict
+    generated_heading: bool = False
+    blocks: list[dict] = field(default_factory=list)
+
+
+def _document_chapters(blocks: list[dict], title: str) -> list[_DocumentChapter]:
+    chapters = []
+    current = _DocumentChapter({"text": title}, generated_heading=True)
+    for block in blocks:
+        role = block["role"]
+        if role == "artifact" or not (block["text"].strip() or block.get("columns")):
+            continue
+        if role == "chapter":
+            if current.blocks or not current.generated_heading:
+                chapters.append(current)
+            current = _DocumentChapter(block)
+        else:
+            current.blocks.append(block)
+    if current.blocks or not current.generated_heading:
+        chapters.append(current)
+    if not chapters:
+        raise InvalidOwnerDocument("document has no readable content after layout analysis")
+    return chapters
+
+
+def _styled_text(block: dict, start: int = 0) -> str:
+    text = block["text"]
+    endings: dict[int, Counter] = {start: Counter(), len(text): Counter()}
+    for span in block.get("spans", []):
+        if span["end"] > start:
+            endings.setdefault(max(start, span["start"]), Counter())[span["style"]] += 1
+            endings.setdefault(span["end"], Counter())[span["style"]] -= 1
+    content = []
+    active: Counter = Counter()
+    tags: tuple[str, ...] = ()
+    previous = start
+    plain_text = False
+    for position, change in sorted(endings.items()):
+        fragment = text[previous:position]
+        if not tags and fragment.replace("\n", ""):
+            plain_text = True
+        content.append(escape(fragment).replace("\n", "<br/>"))
+        active.update(change)
+        next_tags = tuple(style for style in _INLINE_STYLES if active[style] > 0)
+        shared = 0
+        while shared < min(len(tags), len(next_tags)) and tags[shared] == next_tags[shared]:
+            shared += 1
+        content.extend(f"</{tag}>" for tag in reversed(tags[shared:]))
+        content.extend(f"<{tag}>" for tag in next_tags[shared:])
+        tags, previous = next_tags, position
+    # Keep XML serialization from inserting indentation between adjacent inline tags.
+    if not plain_text:
+        content.append(" ")
+    return "".join(content)
+
+
+_BLOCK_WRAPPERS = {
+    "paragraph": ("<p>", "</p>"),
+    "quote": ("<blockquote><p>", "</p></blockquote>"),
+    "caption": ("<figure><figcaption>", "</figcaption></figure>"),
+    "footnote": ('<aside epub:type="footnote" role="doc-footnote"><p>', "</p></aside>"),
+    "sidebar": ('<aside data-document-sidebar=""><p>', "</p></aside>"),
+}
+
+
+def _list_item(block: dict) -> tuple[str, int, int | None]:
+    text = block["text"]
+    ordered = _ORDERED_PREFIX.match(text)
+    if ordered and text[ordered.end():].strip():
+        label = next(value for value in ordered.groups() if value is not None)
+        value = int(label) if label.isdecimal() and len(label) <= 6 else None
+        return "ol", ordered.end(), value
+    bullet = _BULLET_PREFIX.match(text)
+    return "ul", bullet.end() if bullet and text[bullet.end():].strip() else 0, None
+
+
+def _document_table(block: dict, language: str, index: int) -> tuple[str, int]:
+    if "columns" not in block:
+        return "<p>" + _styled_text(block) + "</p>", len(block["text"])
+    labels = [name if name.strip() else (f"Column {position}" if language == "en" else f"第{position}列")
+              for position, name in enumerate(block["columns"], start=1)]
+    if block["rows"]:
+        table = TableSpeech({"columns": labels, "rows": block["rows"]}, language)
+        narration = table.paragraphs(table.fallback())
+    else:
+        narration = ["; ".join(labels)]
+    return (_table_xhtml(block, narration, index, show_headers=any(
+        name.strip() for name in block["columns"])), sum(map(len, narration)))
+
+
+def _document_xhtml(chapter: _DocumentChapter, format: str, language: str) -> tuple[str, list[tuple[int, str, str]], int]:
+    heading_marker = ' data-document-title=""' if chapter.generated_heading else ""
+    content = [f'<section epub:type="chapter" data-openshelf-document="{format}">',
+               f"<h1{heading_marker}>{_styled_text(chapter.heading)}</h1>"]
+    outline = []
+    list_tag = ""
+    table_index = narration_size = 0
+    current_page = chapter.heading.get("page")
+    for index, block in enumerate(chapter.blocks, start=1):
+        role = block["role"]
+        page = block.get("page")
+        if page is not None and (current_page is None or page > current_page):
+            if current_page is not None:
+                if list_tag:
+                    content.append(f"</{list_tag}>")
+                    list_tag = ""
+                label = f"Page {page}" if language == "en" else f"第{page}页"
+                content.append(f'<span epub:type="pagebreak" role="doc-pagebreak" '
+                               f'id="document-page-{page}" aria-label="{label}"></span>')
+            current_page = page
+        if role == "list":
+            tag, start, value = _list_item(block)
+            if tag != list_tag:
+                if list_tag:
+                    content.append(f"</{list_tag}>")
+                content.append(f'<{tag} start="{value}">' if value is not None else f"<{tag}>")
+                list_tag = tag
+                value = None
+            item_attribute = f' value="{value}"' if value is not None else ""
+            content.append(f"<li{item_attribute}>{_styled_text(block, start)}</li>")
+            continue
+        if list_tag:
+            content.append(f"</{list_tag}>")
+            list_tag = ""
+        if role in {"heading", "subheading"}:
+            level = 2 if role == "heading" else 3
+            anchor = f"document-heading-{index}"
+            outline.append((level, anchor, block["text"]))
+            content.append(f'<h{level}><span id="{anchor}">{_styled_text(block)}</span></h{level}>')
+        elif role == "table":
+            table_index += 1
+            table_content, size = _document_table(block, language, table_index)
+            narration_size += size
+            content.append(table_content)
+        else:
+            opening, closing = _BLOCK_WRAPPERS[role]
+            content.extend((opening, _styled_text(block), closing))
+    if list_tag:
+        content.append(f"</{list_tag}>")
+    content.append("</section>")
+    return "".join(content), outline, narration_size
+
+
+def _document_toc(page, outline: list[tuple[int, str, str]]) -> list:
+    from ebooklib import epub
+
+    nodes = []
+    parent = None
+    for level, anchor, title in outline:
+        link = epub.Link(f"{page.file_name}#{anchor}", title, f"{page.file_name}-{anchor}")
+        if level == 2:
+            parent = []
+            nodes.append((link, parent))
+        elif parent is None:
+            nodes.append((link, []))
+        else:
+            parent.append(link)
+    return [(link, children) if children else link for link, children in nodes]
+
+
 def create_epub(data: bytes, format: str, destination: Path, *, source_id: str,
                 title: str, author: str, language: str, sha256: str,
                 visibility: str | None = None, article_cache_dir: str | Path | None = None,
-                offline_llm=None, model_version: str | None = None) -> None:
+                offline_llm=None, model_version: str | None = None,
+                pdf_document: dict | None = None) -> None:
     if hashlib.sha256(data).hexdigest() != sha256:
         raise InvalidOwnerDocument("uploaded document hash mismatch")
     if not re.fullmatch(r"ownerupload:[a-f0-9-]{36}", source_id) or language not in {"en", "zh"}:
         raise InvalidOwnerDocument("invalid owner document identity or language")
+    if pdf_document is not None and format != "pdf":
+        raise InvalidOwnerDocument("PDF layout requires a PDF original")
     capture = None
+    chapters = None
     if format == "article":
         capture = _read_article(data, title, author, language, visibility)
         if not re.fullmatch(r"ownerupload:[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", source_id):
@@ -155,6 +453,20 @@ def create_epub(data: bytes, format: str, destination: Path, *, source_id: str,
         except article.InvalidArticle as exc:
             raise InvalidOwnerDocument(str(exc)) from None
         sections = [(title, _article_xhtml(capture, blocks, notes))]
+    elif format in {"pdf", "docx"}:
+        if not data or len(data) > MAX_BYTES:
+            raise InvalidOwnerDocument("document must be between 1 byte and 16 MiB")
+        if format == "pdf":
+            if pdf_document is None:
+                validate_pdf_input(data)
+                from openshelf.pipeline.pdf_layout import analyze_pdf
+
+                pdf_document = analyze_pdf(data, language)
+            blocks = _pdf_blocks(pdf_document)
+        else:
+            blocks = _docx_blocks(data)
+        chapters = _document_chapters(blocks, title)
+        sections = [(chapter.heading["text"], "") for chapter in chapters]
     else:
         sections = extract_text(data, format)
     from ebooklib import epub
@@ -170,20 +482,29 @@ def create_epub(data: bytes, format: str, destination: Path, *, source_id: str,
         book.add_metadata("OPF", "meta", capture["source_url"], {"property": article.SOURCE_PROPERTY})
         book.add_metadata("OPF", "meta", capture["captured_at"], {"property": article.CAPTURE_PROPERTY})
     pages = []
+    toc = []
+    narration_size = 0
     for index, (heading, text) in enumerate(sections):
         page = epub.EpubHtml(title=heading, file_name=f"section-{index + 1:04}.xhtml", lang=language)
-        if capture is not None:
+        outline = []
+        if chapters is not None:
+            page.content, outline, size = _document_xhtml(chapters[index], format, language)
+            narration_size += size
+            if narration_size > MAX_TEXT:
+                raise InvalidOwnerDocument("document table narration exceeds text limit")
+        elif capture is not None:
             page.content = text
         else:
             paragraphs = [paragraph for paragraph in re.split(r"\n\s*\n", text) if paragraph.strip()]
             page.content = "<h1>" + escape(heading) + "</h1>" + "".join("<p>" + escape(paragraph).replace("\n", "<br/>") + "</p>" for paragraph in paragraphs)
         book.add_item(page)
         pages.append(page)
-    book.toc = tuple(pages)
+        toc.append((page, _document_toc(page, outline)) if outline else page)
+    book.toc = tuple(toc)
     book.spine = pages
     book.add_item(epub.EpubNcx())
     book.add_item(epub.EpubNav())
-    if capture is None:
+    if capture is None and chapters is None:
         _write_stable_epub(book, destination)
         return
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -192,7 +513,17 @@ def create_epub(data: bytes, format: str, destination: Path, *, source_id: str,
     try:
         _write_stable_epub(book, pending)
         validate_owner_epub(pending, source_id, sha256, title=title, author=author,
-                            language=language, visibility=visibility, article_data=data)
+                            language=language, visibility=visibility, article_data=data if capture is not None else None)
+        if chapters is not None:
+            from openshelf.pipeline.epub_parser import parse_epub
+
+            parsed = parse_epub(str(pending))
+            if len(parsed) != len(chapters) or not any(
+                any(char.isalnum() for char in element.text)
+                for chapter, section in zip(chapters, parsed) for element in section.elements
+                if element.spoken and (not chapter.generated_heading or element.id not in section.heading.element_ids)
+            ):
+                raise InvalidOwnerDocument("document has no readable content after layout analysis")
         pending.replace(destination)
     finally:
         pending.unlink(missing_ok=True)
@@ -261,13 +592,14 @@ def _article_xhtml(capture: dict, blocks: list[dict], notes: dict[str, list[str]
     return "".join(content)
 
 
-def _table_xhtml(block: dict, narration: list[str], index: int) -> str:
+def _table_xhtml(block: dict, narration: list[str], index: int, *, show_headers: bool = True) -> str:
     headers = "".join(f'<th scope="col">{escape(header)}</th>' for header in block["columns"])
+    thead = f"<thead><tr>{headers}</tr></thead>" if show_headers else ""
     rows = "".join("<tr>" + "".join(f"<td>{escape(cell)}</td>" for cell in row) + "</tr>" for row in block["rows"])
     paragraphs = "".join(f'<p data-article-note-line="">{escape(line)}</p>' for line in narration)
     return (
         f'<figure data-article-table=""><table id="article-table-{index}" aria-describedby="article-table-note-{index}">'
-        f'<thead><tr>{headers}</tr></thead><tbody>{rows}</tbody></table>'
+        f'{thead}<tbody>{rows}</tbody></table>'
         f'<div id="article-table-note-{index}" data-article-table-note="">{paragraphs}</div></figure>'
     )
 

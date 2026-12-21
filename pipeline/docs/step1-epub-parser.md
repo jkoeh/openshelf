@@ -134,6 +134,33 @@ paragraph appears once in source order and that a readable body survives.
 Section discovery and the existing 50-unit floor for unrecognized sections
 still apply.
 
+## Semantic document imports
+
+PDF input passes a bounded pypdf text and resource preflight before local layout
+analysis. Conversion accepts ordered reviewed layout blocks from the processor
+or invokes the local layout extractor for a direct conversion. A chapter block
+starts a spine item. Text preceding the first chapter is retained under the
+book title, which also names the single chapter when there are no chapter
+blocks. Physical page boundaries do not create chapters. Heading and subheading
+blocks stay in reading order and appear under their chapter in EPUB navigation.
+Source page advances within a chapter have localized `pagebreak` markers
+between content blocks. These markers provide reading navigation and stay out
+of narration.
+
+The generated PDF uses one chapter `section` marked `data-openshelf-document`
+per spine item. Only its first `h1` enters the chapter heading region. Its
+other headings enter the spoken body in their original position. Chapter
+titles and body subtitles retain their formatting, and even short chapters
+are included. Emphasis preserves exact inline text, including its original
+spacing. Quotes, lists, captions and sidebars remain distinct XHTML blocks.
+Footnotes remain visible with footnote semantics and stay out of narration.
+Artifacts are omitted. Tables use the existing grid and separate table speech
+paragraphs linked by `aria-describedby`, so cells do not enter narration twice.
+
+DOCX conversion uses the same chapter, paragraph and inline markup for native
+heading styles, direct bold, italic and highlight formatting. TXT and captured
+articles keep their existing conversion paths.
+
 ## Alice regression
 
 The Standard Ebooks edition parses as:

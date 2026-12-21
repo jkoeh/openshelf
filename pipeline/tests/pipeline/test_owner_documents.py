@@ -7,7 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from openshelf.pipeline.owner_documents import InvalidOwnerDocument, create_epub, extract_text
+from openshelf.pipeline.owner_documents import InvalidOwnerDocument, create_epub, extract_text, validate_pdf_input
 
 
 class OwnerDocumentTests(unittest.TestCase):
@@ -45,6 +45,9 @@ class OwnerDocumentTests(unittest.TestCase):
     def test_pdf_extracts_actual_page_text_in_order_and_rejects_scanned_encrypted(self):
         from pypdf import PdfWriter
         from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+
+        from openshelf.pipeline.epub_parser import parse_epub
+
         writer = PdfWriter()
         for text in ("First page", "Second page"):
             page = writer.add_blank_page(width=300, height=300)
@@ -53,7 +56,16 @@ class OwnerDocumentTests(unittest.TestCase):
             stream = DecodedStreamObject(); stream.set_data(f"BT /F1 12 Tf 20 200 Td ({text}) Tj ET".encode())
             page[NameObject("/Contents")] = stream
         result = io.BytesIO(); writer.write(result)
-        self.assertEqual(extract_text(result.getvalue(), "pdf"), [("Page 1", "First page"), ("Page 2", "Second page")])
+        data = result.getvalue()
+        self.assertEqual(extract_text(data, "pdf"), [("Document", "First page\n\nSecond page")])
+        validate_pdf_input(data)
+        with tempfile.TemporaryDirectory() as folder, patch("openshelf.pipeline.pdf_layout._model_path", return_value=None):
+            path = Path(folder) / "reading.epub"
+            create_epub(data, "pdf", path, source_id="ownerupload:11111111-1111-4111-8111-111111111111",
+                        title="Travel Notes", author="Writer", language="en", sha256=hashlib.sha256(data).hexdigest())
+            section, = parse_epub(str(path))
+            self.assertEqual(section.title, "Travel Notes")
+            self.assertEqual(section.paragraphs, ["First page", "Second page"])
         blank = PdfWriter(); blank.add_blank_page(width=100, height=100)
         result = io.BytesIO(); blank.write(result)
         with self.assertRaisesRegex(InvalidOwnerDocument, "no extractable text"): extract_text(result.getvalue(), "pdf")
@@ -73,6 +85,110 @@ class OwnerDocumentTests(unittest.TestCase):
         self.assertLess(len(data.getvalue()), 16 * 1024 * 1024)
         with self.assertRaisesRegex(InvalidOwnerDocument, "resource limits"):
             extract_text(data.getvalue(), "pdf")
+
+    def test_reviewed_pdf_preserves_semantic_chapters_and_markup_in_reading_and_annotated_epubs(self):
+        from bs4 import BeautifulSoup
+        from ebooklib import epub
+
+        from openshelf.pipeline.epub_annotator import annotate_epub
+        from openshelf.pipeline.epub_parser import parse_epub
+
+        source_id = "ownerupload:11111111-1111-4111-8111-111111111111"
+        data = b"preflighted PDF"
+        specs = [
+            (1, "chapter", "第一章"),
+            (1, "heading", "节标题"),
+            (1, "subheading", "小节"),
+            (1, "paragraph", "Interleaved 所见\n原文"),
+            (1, "footnote", "可见脚注"),
+            (1, "artifact", "OMIT THIS RUNNING HEADER"),
+            (2, "quote", "引用"),
+            (2, "list", "一、列表"),
+            (2, "list", "二、第二项"),
+            (2, "caption", "图注"),
+            (2, "table", "类别 证据 项一 A7"),
+            (2, "sidebar", "附栏"),
+            (3, "chapter", "第二章"),
+            (3, "paragraph", "完整"),
+        ]
+        blocks = [{"id": f"p{page}-b{index}", "page": page, "role": role, "text": text, "uncertain": False}
+                  for index, (page, role, text) in enumerate(specs)]
+        blocks[3]["spans"] = [{"start": 0, "end": 5, "style": "strong"},
+                              {"start": 3, "end": 8, "style": "em"},
+                              {"start": 12, "end": 14, "style": "mark"}]
+        blocks[10].update(columns=["类别", "证据"], rows=[["项一", "A7"]])
+        blocks[-1]["spans"] = [{"start": 0, "end": 1, "style": "strong"}, {"start": 1, "end": 2, "style": "em"}]
+        layout = {"engine": "docling", "pages": 3, "blocks": blocks}
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "reading.epub"
+            rebuilt = Path(folder) / "rebuilt.epub"
+            metadata = {"source_id": source_id, "title": "原书", "author": "Writer", "language": "zh",
+                        "sha256": hashlib.sha256(data).hexdigest(), "pdf_document": layout}
+            create_epub(data, "pdf", path, **metadata)
+            create_epub(data, "pdf", rebuilt, **metadata)
+            self.assertEqual(path.read_bytes(), rebuilt.read_bytes())
+            sections = parse_epub(str(path))
+            self.assertEqual([section.ordinal for section in sections], [1, 2])
+            self.assertEqual(sections[0].paragraphs[:6], ["节标题", "小节", "Interleaved 所见 原文", "引用", "列表", "第二项"])
+            self.assertEqual(sections[1].paragraphs, ["完整"])
+            self.assertIn("图注", sections[0].paragraphs)
+            self.assertIn("附栏", sections[0].paragraphs)
+            self.assertEqual(len([element for element in sections[0].body_elements if "data-article-note-line" in element.html]), 4)
+            self.assertEqual([element.text for element in sections[0].elements if not element.spoken], ["可见脚注"])
+            annotated = Path(folder) / "annotated.epub"
+            annotated.write_bytes(annotate_epub(str(path), sections))
+
+            for candidate in (path, annotated):
+                book = epub.read_epub(str(candidate))
+                html = BeautifulSoup(book.get_item_with_href("section-0001.xhtml").get_content(), "html.parser")
+                next_html = BeautifulSoup(book.get_item_with_href("section-0002.xhtml").get_content(), "html.parser")
+                self.assertEqual(next_html.p.get_text().strip(), "完整")
+                self.assertEqual(html.section["data-openshelf-document"], "pdf")
+                self.assertEqual(html.h2.get_text(strip=True), "节标题")
+                self.assertEqual(html.h3.get_text(strip=True), "小节")
+                self.assertEqual(html.strong.get_text(), "Inter")
+                self.assertEqual(html.mark.get_text(), "所见")
+                self.assertEqual([li.get_text() for li in html.ol.find_all("li")], ["列表", "第二项"])
+                self.assertEqual(html.table.find_all("td")[-1].get_text(), "A7")
+                self.assertIsNotNone(html.find(id=html.table["aria-describedby"]))
+                self.assertEqual(html.aside["epub:type"], "footnote")
+                self.assertEqual(html.find(id="document-page-2")["aria-label"], "第2页")
+                self.assertNotIn("第2页", sections[0].text)
+                self.assertNotIn("OMIT THIS", html.get_text())
+                nav = BeautifulSoup(book.get_item_with_href("nav.xhtml").get_content(), "html.parser")
+                for heading in nav.select('a[href*="#document-heading-"]'):
+                    self.assertIsNotNone(html.find(id=heading["href"].split("#", 1)[1]))
+                self.assertEqual(len(nav.select('li li li a[href*="#document-heading-"]')), 1)
+            self.assertIsNotNone(html.find(id=sections[0].body_elements[2].id))
+
+    def test_docx_headings_and_emphasis_use_the_semantic_reader(self):
+        from ebooklib import epub
+
+        from openshelf.pipeline.epub_parser import parse_epub
+
+        data = io.BytesIO()
+        with zipfile.ZipFile(data, "w") as archive:
+            archive.writestr("word/document.xml", """
+            <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+              <w:body>
+                <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Chapter I</w:t></w:r></w:p>
+                <w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t>Short section</w:t></w:r></w:p>
+                <w:p>
+                  <w:r><w:t>co</w:t></w:r>
+                  <w:r><w:rPr><w:b/><w:i w:val="false"/><w:highlight w:val="yellow"/></w:rPr><w:t>operate</w:t></w:r>
+                </w:p>
+              </w:body>
+            </w:document>""")
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "reading.epub"
+            create_epub(data.getvalue(), "docx", path, source_id="ownerupload:11111111-1111-4111-8111-111111111111",
+                        title="Notes", author="Writer", language="en", sha256=hashlib.sha256(data.getvalue()).hexdigest())
+            section, = parse_epub(str(path))
+            self.assertEqual(section.paragraphs, ["Short section", "cooperate"])
+            book = epub.read_epub(str(path))
+            html = book.get_item_with_href("section-0001.xhtml").get_content().decode()
+            self.assertIn('data-openshelf-document="docx"', html)
+            self.assertIn("co<strong><mark>operate</mark></strong>", html)
 
     def test_generated_epub_is_deterministic_and_has_identity_language_and_order(self):
         from ebooklib import epub

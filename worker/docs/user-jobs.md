@@ -29,6 +29,14 @@ consume only global starts.
 
 ## PC lease release and recovery
 
+PDFs require an explicit `pdf_layout` capability in addition to the relevant
+document capability. A leased PC receives `pdf_review` as a server-derived
+boolean. It is true only for a PDF whose account holder is an active admin,
+or a legacy operator PDF. User-supplied roles, metadata and public visibility
+cannot enable preview. This flag never appears in queue or library results.
+Studio reads the local preview using its loopback token. No cloud endpoint
+returns preview text, corrections or page images.
+
 After stopping local work for an intentional pause, the PC can call
 `POST /api/v1/internal/generation-jobs/{id}/release` with its PC credential
 and a JSON body containing `lease_token`. A successful release returns

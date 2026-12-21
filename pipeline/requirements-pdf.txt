@@ -1,0 +1,10 @@
+# Isolate document models from narration and WhisperX (Python 3.13).
+docling==2.159.1
+docling-core==2.110.0
+docling-parse==7.29.1
+pdfplumber==0.11.11
+pypdf==6.21.4
+pypdfium2==5.16.0
+ebooklib==0.21
+beautifulsoup4
+reportlab==5.1.3

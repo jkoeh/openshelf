@@ -12,6 +12,7 @@ import {
 } from "react-native";
 import Header from "../../components/Header";
 import SourceArticleTable from "../../components/SourceArticleTable";
+import SourceDocument from "../../components/SourceDocument";
 import { useTheme } from "../../hooks/useTheme";
 import { useUploadedBookGate } from "../../hooks/useUploadedBookGate";
 import {
@@ -237,7 +238,7 @@ function SourceReaderView({
 			? '"Noto Serif CJK TC", "Noto Serif CJK SC", "Songti SC", SimSun, serif'
 			: undefined
 		: "Georgia";
-	const firstChapter = chinese
+	const firstChapter = chinese && !currentSection?.document
 		? (currentSection?.blocks.findIndex(
 				(block) => typeof block === "string" && CHINESE_CHAPTER.test(block.trim()),
 			) ?? -1)
@@ -390,7 +391,7 @@ function SourceReaderView({
 							<Text style={{ color: colors.primary }}>Jump to first chapter / 跳至正文</Text>
 						</Pressable>
 					)}
-					{currentSection.blocks.map((block, index) => {
+					{currentSection.document ? <SourceDocument section={currentSection} fontSize={19} /> : currentSection.blocks.map((block, index) => {
 						if (typeof block !== "string") {
 							return (
 								<SourceArticleTable key={index} table={block} chinese={chinese} fontFamily={fontFamily} />

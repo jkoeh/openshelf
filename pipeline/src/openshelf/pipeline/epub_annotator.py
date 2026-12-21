@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import io
-import re
 
 import ebooklib
 from bs4 import BeautifulSoup
@@ -11,7 +10,7 @@ from ebooklib import epub
 
 from openshelf.pipeline.epub_parser import (
     Section,
-    clean_extracted_text,
+    content_tag_text,
     iter_content_tags,
 )
 
@@ -38,13 +37,7 @@ def annotate_epub(epub_path: str, sections: list[Section]) -> bytes:
         soup = BeautifulSoup(item.get_content(), "html.parser")
 
         for tag in iter_content_tags(soup):
-            for marker in tag.find_all(["sup", "sub"]):
-                marker.decompose()
-            for anchor in tag.find_all("a"):
-                if anchor.string and re.fullmatch(r"\d+", anchor.string.strip()):
-                    anchor.decompose()
-
-            text = clean_extracted_text(tag.get_text(separator=" "))
+            text = content_tag_text(tag)
             if not text:
                 continue
             if expected_index >= len(expected):

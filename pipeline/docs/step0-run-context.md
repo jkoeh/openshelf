@@ -107,6 +107,11 @@ metadata contributes to the EPUB hash, and the UUID in `run.json` selects the
 isolated upload destination when the build is uploaded. Older build contexts
 have no upload UUID and retain their existing compatibility.
 
+PDF analysis and Studio review precede `run.json`. Store the reviewed block
+snapshot with the private local upload, bound to the original digest, language
+and layout policy. Reuse the finished EPUB and its hash on resume. Never
+regenerate an older edition in place just to change its layout.
+
 Web article preprocessing runs before `run.json`. The converter pins the
 selected cleanup and table decisions, including deterministic fallbacks, by
 upload and capture digest before writing the EPUB. A retry validates and

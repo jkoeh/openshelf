@@ -8,14 +8,15 @@ import {
 } from "react";
 import {
   type LayoutChangeEvent,
-  type NativeScrollEvent,
-  type NativeSyntheticEvent,
   ScrollView,
   Text,
   View,
 } from "react-native";
 import { useTheme } from "../hooks/useTheme";
+import type { SourceBlockTiming } from "../lib/source-document-timing";
+import type { SourceDocumentSection } from "../lib/source-epub";
 import type { SectionHeading, WordEntry } from "../types";
+import SourceDocument from "./SourceDocument";
 import SyncedText from "./SyncedText";
 
 interface ReadingPaneProps {
@@ -26,6 +27,7 @@ interface ReadingPaneProps {
   activeWordIndex?: number;
   activeChunkIndex?: number;
   onWordPress?: (wordIndex: number) => void;
+  formatted?: { section: SourceDocumentSection; timing: SourceBlockTiming[] };
 }
 
 function ChapterHeading({
@@ -86,6 +88,7 @@ const ReadingPane = forwardRef<ScrollView, ReadingPaneProps>(
       activeWordIndex = -1,
       activeChunkIndex = -1,
       onWordPress,
+      formatted,
     },
     ref,
   ) => {
@@ -96,6 +99,11 @@ const ReadingPane = forwardRef<ScrollView, ReadingPaneProps>(
     const headingActive = Boolean(
       activeWordIndex >= 0 && words?.[activeWordIndex]?.region === "heading",
     );
+    const onHeadingPress = useCallback(
+      () => onWordPress?.(headingWordIndex),
+      [headingWordIndex, onWordPress],
+    );
+    const canSeekHeading = headingWordIndex >= 0 && onWordPress;
 
     const innerScrollRef = useRef<ScrollView>(null);
     const chunkPositions = useRef<Map<number, number>>(new Map());
@@ -169,41 +177,50 @@ const ReadingPane = forwardRef<ScrollView, ReadingPaneProps>(
           alignSelf: "center",
         }}
       >
-        <ChapterHeading
-          heading={heading}
-          fontSize={fontSize}
-          color={colors.text}
-          active={headingActive}
-          onPress={
-            headingWordIndex >= 0 && onWordPress
-              ? () => onWordPress(headingWordIndex)
-              : undefined
-          }
-        />
-        {hasSyncData ? (
-          <SyncedText
-            chunks={chunks}
-            words={words}
-            activeWordIndex={activeWordIndex}
-            activeChunkIndex={activeChunkIndex}
+        {formatted ? (
+          <SourceDocument
+            section={formatted.section}
+            timing={formatted.timing}
             fontSize={fontSize}
+            activeWordIndex={activeWordIndex}
+            headingActive={headingActive}
+            onHeadingPress={canSeekHeading ? onHeadingPress : undefined}
             onWordPress={onWordPress}
             onChunkLayout={handleChunkLayout}
           />
         ) : (
-          chunks.map((chunk, idx) => (
-            <View
-              key={idx}
-              style={{
-                marginBottom: 16,
-                borderRadius: 4,
-                paddingVertical: 2,
-                paddingHorizontal: 4,
-              }}
-            >
-              <Text style={{ color: colors.text, fontSize, lineHeight }}>{chunk}</Text>
-            </View>
-          ))
+          <>
+            <ChapterHeading
+              heading={heading}
+              fontSize={fontSize}
+              color={colors.text}
+              active={headingActive}
+              onPress={canSeekHeading ? onHeadingPress : undefined}
+            />
+            {hasSyncData ? (
+              <SyncedText
+                chunks={chunks}
+                words={words}
+                activeWordIndex={activeWordIndex}
+                activeChunkIndex={activeChunkIndex}
+                fontSize={fontSize}
+                onWordPress={onWordPress}
+                onChunkLayout={handleChunkLayout}
+              />
+            ) : chunks.map((chunk, idx) => (
+              <View
+                key={idx}
+                style={{
+                  marginBottom: 16,
+                  borderRadius: 4,
+                  paddingVertical: 2,
+                  paddingHorizontal: 4,
+                }}
+              >
+                <Text style={{ color: colors.text, fontSize, lineHeight }}>{chunk}</Text>
+              </View>
+            ))}
+          </>
         )}
       </ScrollView>
     );

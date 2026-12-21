@@ -194,6 +194,7 @@ def start_consumer(root: Path = PROJECT_ROOT) -> int:
     log_path = log_dir / f"consumer-production-{datetime.now().strftime('%Y%m%d-%H%M%S')}.log"
     child_env = os.environ.copy()
     child_env.update({"OPENSHELF_PC_TOKEN": pc_token, "R2_BUCKET": "openshelf", "PYTHONUNBUFFERED": "1"})
+    child_env.setdefault("OPENSHELF_PDF_REVIEW", "always")
     command = [str(executable), "-u", str(root / "pipeline" / "scripts" / "openshelf-pipeline.py"),
                "books", "consume-jobs", "--api-base", API_BASE, "--device", "cuda"]
     with log_path.open("a", encoding="utf-8") as log:

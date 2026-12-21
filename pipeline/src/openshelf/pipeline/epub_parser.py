@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+from copy import copy
 from dataclasses import dataclass, field
 from typing import Iterable
 from urllib.parse import unquote, urldefrag
@@ -416,13 +417,24 @@ def _is_spoken(element) -> bool:
     return True
 
 
-def _clean_tag_text(tag) -> str:
+def _document_root(node):
+    return next((tag for tag in (node, *node.parents)
+                 if tag.name == "section" and tag.get("data-openshelf-document") in {"pdf", "docx"}), None)
+
+
+def content_tag_text(tag) -> str:
+    semantic_document = _document_root(tag) is not None
+    if tag.find(["sup", "sub", "a"]) or (semantic_document and tag.find("br")):
+        tag = copy(tag)
     for marker in tag.find_all(["sup", "sub"]):
         marker.decompose()
     for anchor in tag.find_all("a"):
         if anchor.string and re.fullmatch(r"\d+", anchor.string.strip()):
             anchor.decompose()
-    return clean_extracted_text(tag.get_text(separator="" if has_han(tag.get_text()) else " "))
+    if semantic_document:
+        for linebreak in tag.find_all("br"):
+            linebreak.replace_with(" ")
+    return clean_extracted_text(tag.get_text(separator="" if semantic_document or has_han(tag.get_text()) else " "))
 
 
 def _is_heading_tag(tag) -> bool:
@@ -434,7 +446,14 @@ def _is_article_title(tag) -> bool:
             and tag.parent.name == "article" and tag.parent.has_attr("data-openshelf-article"))
 
 
+def _is_document_title(tag) -> bool:
+    return tag.name == "h1" and tag.has_attr("data-document-title") and _document_root(tag.parent) is not None
+
+
 def _leading_heading_tags(candidate, excluded_roots: Iterable | None = None) -> list:
+    if not isinstance(candidate, list) and _document_root(candidate) is candidate:
+        title = candidate.find("h1", recursive=False)
+        return [title] if title is not None and content_tag_text(title) else []
     headings = []
     for tag in iter_content_tags(candidate, excluded_roots):
         text = clean_extracted_text(tag.get_text(separator=" "))
@@ -452,6 +471,9 @@ def _leading_heading_tags(candidate, excluded_roots: Iterable | None = None) -> 
 def _heading_texts(heading_tags: list) -> list[str]:
     texts = []
     for tag in heading_tags:
+        if _document_root(tag) is not None:
+            texts.append(content_tag_text(tag))
+            continue
         # Gutenberg embeds illustration captions inside chapter heading tags.
         # Strip them only from heading metadata, leaving source elements intact.
         heading = BeautifulSoup(str(tag), "html.parser")
@@ -487,9 +509,9 @@ def _navigation_labels(book) -> dict[str, str]:
 
     def visit(items):
         for entry in items or []:
+            children = ()
             if isinstance(entry, tuple):
-                visit(entry[1])
-                entry = entry[0]
+                entry, children = entry
             href = getattr(entry, "href", "")
             title = getattr(entry, "title", "")
             if href and title:
@@ -497,6 +519,7 @@ def _navigation_labels(book) -> dict[str, str]:
                 path = urldefrag(target)[0]
                 labels.setdefault(path, clean_extracted_text(title))
                 labels.setdefault(target, clean_extracted_text(title))
+            visit(children)
 
     visit(getattr(book, "toc", []))
     return labels
@@ -509,7 +532,7 @@ def _classify_candidate(
     heading_texts: list[str],
     nav_label: str,
 ) -> tuple[str, int | None, str]:
-    if heading_tags and _is_article_title(heading_tags[0]):
+    if heading_tags and (_is_article_title(heading_tags[0]) or _is_document_title(heading_tags[0])):
         return "chapter", None, ""
     semantic = _semantic_type_for_node(candidate)
     if semantic is None:
@@ -628,7 +651,7 @@ def _extract_content_elements(
     heading_tags = {id(tag) for tag in _leading_heading_tags(candidate, excluded_roots)}
     index = 0
     for tag in iter_content_tags(candidate, excluded_roots):
-        text = _clean_tag_text(tag)
+        text = content_tag_text(tag)
         if not text:
             continue
         element_id = f"sec{sequence}-el{index:04d}"
@@ -695,8 +718,10 @@ def parse_epub(epub_path: str) -> list[Section]:
     for item in _document_items(book):
         filename = item.get_name()
         soup = BeautifulSoup(item.get_content(), "html.parser")
-        _remove_project_gutenberg_boilerplate(soup)
-        if _should_skip(filename, soup) or _is_project_gutenberg_boilerplate(soup):
+        imported_document = soup.find("section", attrs={"data-openshelf-document": {"pdf", "docx"}})
+        if imported_document is None:
+            _remove_project_gutenberg_boilerplate(soup)
+        if _should_skip(filename, soup) or (imported_document is None and _is_project_gutenberg_boilerplate(soup)):
             continue
 
         candidates = _semantic_candidates(soup)
@@ -731,9 +756,9 @@ def parse_epub(epub_path: str) -> list[Section]:
             sequence = len(sections) + 1
             elements, heading_indexes = _extract_content_elements(candidate, sequence, excluded)
             heading_ids = [elements[index].id for index in heading_indexes]
-            if heading_tags and _is_article_title(heading_tags[0]):
-                article_title = heading_texts[0]
-                heading = SectionHeading(display_title=article_title, spoken_text=article_title,
+            if heading_tags and (_is_article_title(heading_tags[0]) or _is_document_title(heading_tags[0])):
+                display_title = heading_texts[0]
+                heading = SectionHeading(display_title=display_title, spoken_text=display_title,
                                          element_ids=heading_ids)
             else:
                 heading = _build_heading(

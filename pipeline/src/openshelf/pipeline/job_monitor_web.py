@@ -13,12 +13,19 @@ from pathlib import Path
 import psutil
 
 from openshelf.config import PROJECT_ROOT
-from openshelf.pipeline import job_monitor as monitor
+from openshelf.pipeline import job_monitor as monitor, pdf_review
 
 ASSETS = Path(__file__).with_name("monitor")
 FILES = {"/": ("index.html", "text/html"), "/dashboard.css": ("dashboard.css", "text/css"),
-         "/dashboard.js": ("dashboard.js", "text/javascript")}
-JOB_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\Z")
+         "/dashboard.js": ("dashboard.js", "text/javascript"),
+         "/pdf-review.js": ("pdf-review.js", "text/javascript")}
+UUID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+JOB_ID = re.compile(UUID)
+PDF_REVIEW = "/api/pdf-review"
+PDF_APPROVAL = PDF_REVIEW + "/approve"
+PDF_PAGE = re.compile(rf"{PDF_REVIEW}/({UUID})/pages/([1-9][0-9]{{0,3}})(\.png)?")
+PDF_BLOCK_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
+PDF_HEADING_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff]")
 
 
 def redact(text: str, root: Path) -> str:
@@ -121,7 +128,8 @@ class Handler(BaseHTTPRequestHandler):
     def send(self, status, body, content_type="application/json"):
         data = json.dumps(body).encode() if content_type == "application/json" else body
         self.send_response(status)
-        self.send_header("Content-Type", content_type + "; charset=utf-8")
+        self.send_header("Content-Type", content_type if content_type == "image/png"
+                         else content_type + "; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -129,7 +137,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cross-Origin-Resource-Policy", "same-origin")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self'; "
-                         "style-src 'self'; connect-src 'self'; img-src 'self' data:; "
+                         "style-src 'self'; connect-src 'self'; img-src 'self' data: blob:; "
+                         "object-src 'none'; "
                          "frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
         self.end_headers()
         self.wfile.write(data)
@@ -162,8 +171,33 @@ class Handler(BaseHTTPRequestHandler):
                 self.send(502, {"error": str(exc)})
             except Exception:
                 self.send(500, {"error": "Could not load the monitor. Try refreshing."})
+        elif self.path == PDF_REVIEW:
+            try:
+                self.send(200, {"review": pdf_review.summary(self.server.root),
+                                "progress": pdf_review.progress(self.server.root)})
+            except (ValueError, OSError):
+                self.send(503, {"error": "PDF review is temporarily unavailable."})
+        elif match := PDF_PAGE.fullmatch(self.path):
+            self.get_pdf_page(*match.groups())
         else:
             self.send(404, {"error": "Not found."})
+
+    def get_pdf_page(self, review_id, number, png):
+        try:
+            if png:
+                data = pdf_review.image(self.server.root, review_id, int(number))
+                if data is not None:
+                    self.send(200, data, "image/png")
+                    return
+            else:
+                self.send(200, pdf_review.page(self.server.root, review_id, int(number)))
+                return
+        except ValueError:
+            pass
+        except OSError:
+            self.send(503, {"error": "PDF page is temporarily unavailable."})
+            return
+        self.send(404, {"error": "This PDF page is no longer available."})
 
     def do_POST(self):
         if not self.boundary(api=True):
@@ -175,13 +209,17 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            if not 0 < length <= 4096:
+            limit = 256 * 1024 if self.path == PDF_APPROVAL else 4096
+            if not 0 < length <= limit:
                 raise ValueError
             data = json.loads(self.rfile.read(length))
             if not isinstance(data, dict):
                 raise ValueError
-        except (ValueError, OSError):
+        except (ValueError, OSError, RecursionError):
             self.send(400, {"error": "Invalid request."})
+            return
+        if self.path == PDF_APPROVAL:
+            self.approve_pdf(data)
             return
         try:
             with self.server.control_lock:
@@ -226,8 +264,35 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             self.send(500, {"error": "Action failed. Refresh the dashboard and try again."})
 
+    def approve_pdf(self, data):
+        if (set(data) != {"id", "edits"} or not isinstance(data["id"], str)
+                or not JOB_ID.fullmatch(data["id"]) or not isinstance(data["edits"], list)
+                or len(data["edits"]) > 512 or not all(valid_pdf_edit(edit) for edit in data["edits"])):
+            self.send(400, {"error": "Invalid PDF review approval."})
+            return
+        try:
+            pdf_review.approve(self.server.root, data["id"], data["edits"])
+        except ValueError:
+            self.send(409, {"error": "This PDF review or its edits are no longer valid. Refresh and try again."})
+        except OSError:
+            self.send(503, {"error": "Could not save the PDF review. Try again."})
+        else:
+            self.send(200, {"ok": True})
+
     def do_OPTIONS(self):
         self.send(403, {"error": "Cross-origin access is disabled."})
+
+
+def valid_pdf_edit(edit):
+    if (not isinstance(edit, dict) or set(edit) not in ({"id", "role"}, {"id", "role", "text"})
+            or not isinstance(edit["id"], str) or not PDF_BLOCK_ID.fullmatch(edit["id"])
+            or not isinstance(edit["role"], str)):
+        return False
+    if "text" not in edit:
+        return True
+    text = edit["text"]
+    return (edit["role"] in {"chapter", "heading", "subheading"} and isinstance(text, str)
+            and 0 < len(text) <= 300 and bool(text.strip()) and not PDF_HEADING_CONTROL.search(text))
 
 
 def main():

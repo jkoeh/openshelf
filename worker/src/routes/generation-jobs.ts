@@ -61,6 +61,7 @@ const Claim = z.object({
 	documents: z.boolean().default(false),
 	user_documents: z.boolean().default(false),
 	articles: z.boolean().default(false),
+	pdf_layout: z.boolean().default(false),
 });
 const Lease = z.object({ lease_token: z.string().uuid() });
 const Progress = Lease.extend({
@@ -88,6 +89,7 @@ const ClaimJob = Job.extend({
 	language: z.enum(["en", "zh"]),
 	epub_sha256: z.string().nullable(),
 	provenance: z.record(z.unknown()),
+	pdf_review: z.boolean(),
 	lease_token: z.string(),
 });
 const ClaimResponse = z.object({ job: ClaimJob.nullable() });
@@ -985,7 +987,7 @@ internal.openapi(claim, async (c) => {
 		);
 	const db = c.env.JOB_DB!,
 		timestamp = now();
-	const { expressive, mandarin, documents, user_documents, articles, english, job_id } =
+	const { expressive, mandarin, documents, user_documents, articles, pdf_layout, english, job_id } =
 		c.req.valid("json");
 	await db
 		.prepare(`UPDATE generation_jobs SET state='failed',stage='failed',error_code='LEASE_EXHAUSTED',lease_token=NULL,lease_until=NULL,updated_at=?
@@ -1002,6 +1004,7 @@ internal.openapi(claim, async (c) => {
 		)
 		AND (j.mode='standard' OR ?=1) AND (b.language='en' OR ?=1)
 		AND (j.source_id NOT LIKE 'ownerupload:%' OR CASE WHEN u.user_id IS NULL THEN ? ELSE ? END = 1)
+		AND (u.format IS NOT 'pdf' OR ?=1)
 		AND (u.user_id IS NULL OR json_extract(b.provenance,'$.article_version') IS NULL OR
 			(?=1 AND u.visibility='private' AND json_extract(b.provenance,'$.article_version')=1
 			 AND EXISTS(SELECT 1 FROM users WHERE id=u.user_id AND admin=1)))
@@ -1021,6 +1024,7 @@ internal.openapi(claim, async (c) => {
 			mandarin ? 1 : 0,
 			documents ? 1 : 0,
 			user_documents ? 1 : 0,
+			pdf_layout ? 1 : 0,
 			articles ? 1 : 0,
 			timestamp.slice(0, 10),
 			english ? 1 : 0,
@@ -1058,7 +1062,10 @@ internal.openapi(claim, async (c) => {
 	}
 	const job = await db
 		.prepare(
-			`SELECT j.${fields.replaceAll(",", ",j.")},b.epub_url,b.title,b.author,b.language,b.provenance,b.epub_sha256 FROM generation_jobs j JOIN source_books b ON b.source_id=j.source_id WHERE j.id=? AND j.lease_token=?`,
+			`SELECT j.${fields.replaceAll(",", ",j.")},b.epub_url,b.title,b.author,b.language,b.provenance,b.epub_sha256,
+			 EXISTS(SELECT 1 FROM owner_uploads u WHERE u.source_id=j.source_id AND u.format='pdf'
+			   AND (u.user_id IS NULL OR EXISTS(SELECT 1 FROM users WHERE id=u.user_id AND admin=1))) AS pdf_review
+			 FROM generation_jobs j JOIN source_books b ON b.source_id=j.source_id WHERE j.id=? AND j.lease_token=?`,
 		)
 		.bind(candidate.id, lease)
 		.first<
@@ -1068,6 +1075,7 @@ internal.openapi(claim, async (c) => {
 				author: string;
 				language: "en" | "zh";
 				provenance: string;
+				pdf_review: number;
 				epub_sha256: string | null;
 			}
 		>();
@@ -1077,6 +1085,7 @@ internal.openapi(claim, async (c) => {
 				? {
 						...job,
 						provenance: JSON.parse(job.provenance) as Record<string, unknown>,
+						pdf_review: job.pdf_review === 1,
 						lease_token: lease,
 					}
 				: null,

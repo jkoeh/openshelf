@@ -122,7 +122,7 @@ class DashboardTests(unittest.TestCase):
             self.assertIsNone(monitor.local_progress(self.root, running))
 
     def test_static_assets_are_allowlisted_and_framing_blocked(self):
-        for path in ("/", "/dashboard.js", "/dashboard.css"):
+        for path in ("/", "/dashboard.js", "/dashboard.css", "/pdf-review.js"):
             status, body, headers = self.request(path, **{"X-Monitor-Token": ""})
             self.assertEqual(status, 200)
             self.assertTrue(body)
@@ -130,6 +130,64 @@ class DashboardTests(unittest.TestCase):
             self.assertNotIn(self.server.token.encode(), body)
         for path in ("/../../worker/.secrets/prod-owner-token", "/pipeline/.env", "/?token=anything"):
             self.assertEqual(self.request(path)[0], 404)
+
+    def test_pdf_review_routes_authenticate_and_only_access_exact_review_pages(self):
+        review_id = "b5c8faca-8397-4638-bb68-dfdc3841fb08"
+        path = f"/api/pdf-review/{review_id}/pages/2"
+        review = {"id": review_id, "title": "Private document", "pages": 3}
+        png = b"\x89PNG\r\n\x1a\nfixture"
+        with patch.object(web, "pdf_review") as pdf:
+            pdf.summary.return_value = review
+            pdf.progress.return_value = None
+            pdf.page.return_value = {"page": 2, "blocks": []}
+            pdf.image.return_value = png
+            for route in ("/api/pdf-review", path, path + ".png"):
+                self.assertEqual(self.request(route, **{"X-Monitor-Token": ""})[0], 401)
+                self.assertEqual(self.request(route, **{"Sec-Fetch-Site": "cross-site"})[0], 403)
+            self.assertEqual(pdf.mock_calls, [])
+            for route in (f"/api/pdf-review/{review_id}/pages/0", path + ".pdf", path + "?file=secret",
+                          "/api/pdf-review/../pages/1", f"/api/pdf-review/{review_id}/pages/123456"):
+                self.assertEqual(self.request(route)[0], 404)
+            self.assertEqual(pdf.mock_calls, [])
+            self.api.list_jobs.side_effect = RuntimeError("Queue offline")
+            status, body, headers = self.request("/api/pdf-review")
+            self.assertEqual((status, json.loads(body)), (200, {"review": review, "progress": None}))
+            self.assertEqual(headers["Cache-Control"], "no-store")
+            self.api.list_jobs.assert_not_called()
+            self.assertEqual(json.loads(self.request(path)[1]), {"page": 2, "blocks": []})
+            status, body, headers = self.request(path + ".png")
+            self.assertEqual((status, body, headers["Content-Type"]), (200, png, "image/png"))
+            self.assertEqual(headers["Cross-Origin-Resource-Policy"], "same-origin")
+            pdf.page.assert_called_once_with(self.root, review_id, 2)
+            pdf.image.assert_called_once_with(self.root, review_id, 2)
+            pdf.page.side_effect = ValueError("Private document path")
+            status, body, _ = self.request(path)
+            self.assertEqual(status, 404)
+            self.assertNotIn(b"Private document path", body)
+            pdf.image.return_value = None
+            self.assertEqual(self.request(path + ".png")[0], 404)
+
+    def test_pdf_approval_requires_same_origin_json_and_bounded_edits(self):
+        path = "/api/pdf-review/approve"
+        review_id = "b5c8faca-8397-4638-bb68-dfdc3841fb08"
+        edit = {"id": "page-1_heading", "role": "chapter", "text": "Chapter one"}
+        payload = {"id": review_id, "edits": [edit]}
+        with patch.object(web, "pdf_review") as pdf:
+            for headers in ({"Origin": ""}, {"Origin": "https://foreign.example"},
+                            {"X-Monitor-Token": ""}, {"Content-Type": "text/plain"}):
+                self.assertIn(self.request(path, "POST", payload, **headers)[0], (401, 403))
+            for edits in ("not a list", [edit] * 513, [{**edit, "id": "../../private"}],
+                          [{**edit, "text": "x" * 301}], [{**edit, "text": "a\u0000b"}],
+                          [{**edit, "role": "paragraph"}], [{**edit, "file": "secret"}]):
+                self.assertEqual(self.request(path, "POST", {"id": review_id, "edits": edits})[0], 400)
+            self.assertEqual(self.request(path, "POST", **{"Content-Length": str(256 * 1024 + 1)})[0], 400)
+            pdf.approve.assert_not_called()
+            self.assertEqual(self.request(path, "POST", payload)[0], 200)
+            pdf.approve.assert_called_once_with(self.root, review_id, [edit])
+            pdf.approve.side_effect = ValueError("Private document path")
+            status, body, _ = self.request(path, "POST", payload)
+            self.assertEqual(status, 409)
+            self.assertNotIn(b"Private document path", body)
 
     def test_mutations_require_origin_token_json_and_small_object(self):
         payload = {"id": job()["id"], "action": "cancel"}

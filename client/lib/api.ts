@@ -322,4 +322,20 @@ export function epubUrl(author: string, title: string): string {
 	return `${API_BASE}${bookPath(author, title)}/epub`;
 }
 
+export async function fetchPublishedEpub(
+	author: string,
+	title: string,
+	signal: AbortSignal,
+	credentials: RequestCredentials | undefined,
+): Promise<Uint8Array> {
+	const response = await fetch(epubUrl(author, title), {
+		cache: "no-store", redirect: "error", signal, credentials,
+	});
+	if (!response.ok || !response.headers.get("Content-Type")?.startsWith("application/epub+zip")) {
+		await response.body?.cancel();
+		throw new Error("This reading copy is unavailable.");
+	}
+	return readBoundedSource(response, 32 * 1024 * 1024);
+}
+
 export { ApiError };

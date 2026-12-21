@@ -4,10 +4,10 @@ const fragment = location.hash.slice(1);
 if (fragment) { sessionStorage.setItem('monitor-session', fragment); history.replaceState(null, '', '/'); }
 const token = sessionStorage.getItem('monitor-session') || '';
 let snapshot, busy = false, closed = false, refreshing = false;
-async function api(path, data) {
+async function api(path, data, signal) {
   const response = await fetch(path, {method: data ? 'POST' : 'GET', headers: {
     'X-Monitor-Token': token, ...(data ? {'Content-Type': 'application/json'} : {})
-  }, ...(data ? {body: JSON.stringify(data)} : {}), cache: 'no-store', credentials: 'omit'});
+  }, ...(data ? {body: JSON.stringify(data)} : {}), cache: 'no-store', credentials: 'omit', signal});
   const result = await response.json();
   if (!response.ok) throw new Error(result.error || 'Could not reach the monitor.');
   return result;

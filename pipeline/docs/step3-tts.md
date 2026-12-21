@@ -6,6 +6,12 @@
 
 ## Purpose
 
+On Windows the job consumer defaults the narration child to
+`ARROW_DEFAULT_MEMORY_POOL=system`. The installed Arrow allocator crashed
+while WhisperX constructed pandas string arrays in CPU alignment tests.
+An explicit operator setting wins. This changes memory allocation only and
+leaves word timing and the audio format unchanged.
+
 OPF language controls models/alignment (`en`/`zh`). Mandarin standard jobs use
 Qwen3 CustomVoice Serena; optional Mandarin Kokoro uses `z` and
 Mandarin-only casting; shared Chinese units control synthesis budgets and

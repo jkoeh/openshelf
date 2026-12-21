@@ -34,10 +34,13 @@ Owner documents use `pipeline/owner_documents.py` for bounded PDF/DOCX/TXT
 extraction and deterministic EPUB construction. The consumer authenticates raw
 downloads, verifies SHA-256 and the explicit rights/publication acknowledgement,
 then runs the normal local EPUB pipeline. Uploaded originals never become public
-source reading copies. `pypdf` is the only additional extraction dependency;
+source reading copies. PDF conversion uses bounded `pypdf` preflight, a
+separate local Docling runtime and optional loopback Qwen role checks as
+specified in [PDF processing](docs/pdf-processing.md).
 DOCX uses standard-library ZIP/XML parsing, rejects DTD/entities in supported XML
-encodings, and executes no macros or external resources. Extraction runs in a
-60-second subprocess; pypdf configuration limits decoded stream sizes and parsing.
+encodings, and executes no macros or external resources. Non-PDF extraction
+runs in a 60-second subprocess. PDF stages have separate time limits and
+renew their lease throughout processing and owner review.
 
 Web articles use a separate bounded plain-text JSON capture. `article.py`
 validates the closed block contract, removes clear boilerplate and pins
@@ -49,7 +52,8 @@ Only the private reading EPUB enters the normal account narration DAG.
 Signed-in account uploads reuse document extraction. The PC claims them only
 with `user_documents` capability, uses its lease to access the original and
 upload the validated reading EPUB, and synthesizes with a fixed local Kokoro
-or Qwen voice and WhisperX. It creates no LLM client for these jobs. New account
+or Qwen voice and WhisperX. Narration creates no LLM client. PDF structure
+review is local and occurs before EPUB creation. New account
 uploads use UUID-scoped local and R2 storage in both visibility modes. Their
 titles, authors and text stay out of consumer and Studio logs, and their builds
 do not participate in the legacy catalog upload or sync.

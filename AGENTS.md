@@ -158,7 +158,8 @@ flowchart LR
         J_IMPORT --> R_JOBS
         J1[Poll + lease job] --> J2[Cached exact EPUB or approved source access]
         J2 --> J2R[Verify source-specific public-domain rights + EPUB identity]
-        J_DOC[PDF/DOCX/TXT extraction<br/>rights acknowledgement + ordered EPUB] --> J3
+        J_PDF[PDF preflight and offline Docling layout<br/>local Qwen role checks] --> J_REVIEW[Owner PDF preview in Studio<br/>automatic for other accounts]
+        J_REVIEW --> J_DOC[Structured document blocks<br/>rights acknowledgement + semantic EPUB] --> J3
         J_ARTICLE[Offline block validation and cleanup<br/>table grid + narration note] --> J_DOC
         J_DOC -->|account reading EPUB via Worker| R_USER
         J3 -->|account outputs only in isolated prefix| R_USER
@@ -169,6 +170,7 @@ flowchart LR
     J3 --> R_M4A
     J3 --> R_CD
     W_UPLOAD --> J_DOC
+    W_UPLOAD -->|PDF| J_PDF
     W_UPLOAD --> J_ARTICLE
 ```
 
@@ -492,6 +494,17 @@ The PC uses an isolated Mandarin Python runtime, advertises Mandarin claim
 capability only when configured, and pins checkpoint/settings in `run.json`.
 Existing Kokoro Mandarin renditions retain their identity. Chinese source script and punctuation
 are retained in reading and sync. Expressive generation remains English-only.
+
+### PDF conversion and local review
+
+PDF uploads require an updated PC advertising `pdf_layout`. The Worker
+authorizes Studio preview only for the platform owner's own uploads and
+legacy operator PDFs. Only the leased PC handles the original. Follow
+[PDF processing](pipeline/docs/pdf-processing.md) for isolated model setup,
+review, authenticated local page comparison and resumable conversion.
+Reading order, hierarchy and inline emphasis survive conversion. Physical
+page numbers never become synthetic chapters. The audio DAG and WhisperX
+continue to consume the validated EPUB.
 
 ## Docs-First Workflow (mandatory)
 

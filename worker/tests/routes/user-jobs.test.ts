@@ -115,6 +115,27 @@ async function putArtifacts(upload: Awaited<ReturnType<typeof savedUpload>>, bui
 }
 
 describe("account document jobs", () => {
+	it.each([true, false])(
+		"authorizes PDF preview from the current creator role (admin=%s)",
+		async (admin) => {
+			const user = await seedSession(env.JOB_DB, { admin });
+			const upload = await savedUpload(user.id);
+			await env.JOB_DB.batch([
+				env.JOB_DB.prepare("UPDATE owner_uploads SET format='pdf' WHERE id=?").bind(upload.id),
+				env.JOB_DB.prepare(
+					"UPDATE source_books SET provenance=json_set(provenance,'$.format','pdf','$.pdf_review',1) WHERE source_id=?",
+				).bind(upload.source_id),
+			]);
+			const { id } = await (await start(upload.source_id, user.headers)).json<{ id: string }>();
+			const capabilities = { user_documents: true, job_id: id };
+			expect(await claim(capabilities)).toBeNull();
+			expect(await claim({ ...capabilities, pdf_layout: true })).toMatchObject({
+				id,
+				pdf_review: admin,
+			});
+		},
+	);
+
 	it("requires the creator's active owner role and an article-capable PC for articles", async () => {
 		const owner = await seedSession(env.JOB_DB, { admin: true });
 		const upload = await savedUpload(owner.id);

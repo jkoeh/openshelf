@@ -69,6 +69,11 @@ npm run build:web
   account changes, and expired sessions clear account-specific state. See
   `plans/user-library-client.md` for the My books and import flow.
   `plans/user-book-reader.md` specifies upload routing and account-scoped playback.
+  Semantic PDF and DOCX EPUBs use the `data-openshelf-document` chapter marker.
+  Native reader components retain the chapter structure, inline emphasis,
+  notes and table layout. Finished account books can render this layout from
+  their authorized EPUB when it matches the selected build's section text.
+  The section response still supplies the timing, seeking and scroll targets.
 - The web owner can import articles from My books. Capture is an explicit
   clipboard handoff from the bookmarklet or optional Chromium extension in
   `public/article-capture/`. Both use the same visible DOM walker. The React

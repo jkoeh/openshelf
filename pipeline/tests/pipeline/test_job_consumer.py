@@ -375,7 +375,7 @@ class ConsumerTests(unittest.TestCase):
                     patch.object(consumer, "mandarin_runtime", return_value=None):
                 self.assertEqual(consumer.main(["--api-base", "https://example.com/api/v1", "--once"]), 0)
                 request = connect.return_value.posts[0]
-                self.assertEqual(request, ("/internal/generation-jobs/claim", {"expressive": expected, "mandarin": False, "documents": True, "user_documents": True, "articles": True, "english": True}))
+                self.assertEqual(request, ("/internal/generation-jobs/claim", {"expressive": expected, "mandarin": False, "documents": True, "user_documents": True, "articles": True, "pdf_layout": True, "english": True}))
                 self.assertNotIn(key or "unconfigured", str(request))
 
     def test_pause_stops_synthesis_before_release_and_never_finishes_job(self):

@@ -24,3 +24,8 @@ In article EPUBs the table and its note wrapper have a fixed association via
 `aria-describedby`. The annotator assigns playback IDs only to content
 elements, including the individual note paragraphs. It retains the grid and
 the note wrapper so this association is independent of playback IDs.
+
+Semantic PDF and DOCX heading links use anchors inside headings. Annotation
+preserves these anchors, nested emphasis, and the table grid and note wrappers
+when applying playback IDs. The parser and annotator normalize the same
+inline text so Chinese and emphasis within a word retain accurate bindings.
