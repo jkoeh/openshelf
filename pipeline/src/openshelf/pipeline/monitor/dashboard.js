@@ -13,6 +13,13 @@ async function api(path, data) {
   return result;
 }
 function element(tag, text, className) { const node = document.createElement(tag); if (text !== undefined) node.textContent = text; if (className) node.className = className; return node; }
+function narrationLabel(job) {
+  if (job.source_id === 'user-document') return 'Standard';
+  if (job.mode === 'expressive') return 'Chatterbox · Expressive';
+  if (job.rendition === 'qwen3-serena') return 'Qwen3 · Serena';
+  if (job.rendition === 'kokoro-af-heart') return 'Kokoro · Heart';
+  return 'Standard';
+}
 function stage(job) {
   if (job.state === 'queued') return [0, 'Waiting in the wings', 'Queued · ready when the consumer is free'];
   if (job.state === 'completed') return [100, 'Ready for the bookshelf', job.source_id === 'user-document' ? 'Audio ready' : 'Audio published'];
@@ -63,14 +70,14 @@ function render() {
     const top = element('div', undefined, 'book-top'); const badge = element('span', job.status.startsWith('Stuck') ? 'LEASE EXPIRED' : working ? 'IN PRODUCTION' : job.priority ? 'UP NEXT · HIGH PRIORITY' : 'QUEUED', `badge ${job.status.startsWith('Stuck') ? 'stuck' : ''}`);
     const owl = element('div', '🦉', 'owl'); owl.setAttribute('aria-hidden','true'); top.append(badge, owl);
     const [percent, label, note] = stage(job); const progress = element('div', undefined, 'progress'); progress.append(element('span', undefined, `p${percent}`)); progress.setAttribute('role','progressbar'); progress.setAttribute('aria-valuenow',percent); progress.setAttribute('aria-valuemin','0'); progress.setAttribute('aria-valuemax','100'); progress.setAttribute('aria-label','Audio creation milestone');
-    const metadata = element('div', undefined, 'book-meta'); metadata.append(element('span',job.mode === 'standard' ? 'Kokoro · Heart' : 'Chatterbox · Expressive'), element('span',`Attempt ${job.attempts}`), element('span', working ? `Heartbeat ${job.heartbeat_age} ago` : `Added ${job.age} ago`));
+    const metadata = element('div', undefined, 'book-meta'); metadata.append(element('span',narrationLabel(job)), element('span',`Attempt ${job.attempts}`), element('span', working ? `Heartbeat ${job.heartbeat_age} ago` : `Added ${job.age} ago`));
     card.append(top, element('h3',job.title), element('p',job.author,'author'), element('div', label, 'stage'), progress, element('div',job.status.startsWith('Stuck') ? 'Lease expired. The consumer can reclaim this job.' : `${note} · ${percent}% milestone`, 'stage-note'), metadata, actions(job));
     $('active').append(card);
   }
   if (!active.length) $('active').append(element('div','All quiet on the workbench. Read a new book to add its audiobook to the queue.','empty'));
   $('recent').replaceChildren();
   for (const job of recent) {
-    const row = element('div', undefined, 'history-row'); const title = element('div', undefined, 'history-title'); title.append(element('strong',job.title),element('small',`${job.author} · ${job.mode === 'standard' ? 'Kokoro' : 'Expressive'}${job.error_code ? ' · '+job.error_code : ''}`));
+    const row = element('div', undefined, 'history-row'); const title = element('div', undefined, 'history-title'); title.append(element('strong',job.title),element('small',`${job.author} · ${narrationLabel(job)}${job.error_code ? ' · '+job.error_code : ''}`));
     row.append(element('div',undefined,'book-icon'),title,element('span',job.state.toUpperCase(),`badge ${job.state}`),element('time',`${job.heartbeat_age} ago`),actions(job)); $('recent').append(row);
   }
   if (!recent.length) $('recent').append(element('div','Your finished books will appear here.','empty'));

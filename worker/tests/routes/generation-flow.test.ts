@@ -358,6 +358,14 @@ describe("source search and generation API", () => {
 			}>()
 		).job;
 		expect(job.language).toBe("zh");
+		const studio = async () =>
+			(await request("/admin/generation-jobs", "GET", undefined, ownerToken)).json<{
+				active: unknown[];
+				recent: unknown[];
+			}>();
+		expect((await studio()).active).toContainEqual(
+			expect.objectContaining({ id: job.id, rendition: "qwen3-serena" }),
+		);
 		expect(job.epub_sha256).toMatch(/^[a-f0-9]{64}$/);
 		expect(job.provenance).toEqual(book.provenance);
 		const title = await sourceTitleSlug("", sourceId);
@@ -404,6 +412,9 @@ describe("source search and generation API", () => {
 				)
 			).status,
 		).toBe(200);
+		expect((await studio()).recent).toContainEqual(
+			expect.objectContaining({ id: job.id, rendition: "qwen3-serena" }),
+		);
 	});
 	it("downloads an indexed EPUB independently of failed audio, PC credentials, and quotas", async () => {
 		await sync([source(2554, "Crime and Punishment")]);
@@ -509,6 +520,7 @@ describe("source search and generation API", () => {
 		expect(body.active.map((job) => job.id)).toEqual([second.id, first.id]);
 		expect(body.active[0]).toMatchObject({
 			title: "A Second Book",
+			rendition: "kokoro-af-heart",
 			priority: 1,
 			state: "queued",
 			lease_until: null,
@@ -950,6 +962,10 @@ describe("source search and generation API", () => {
 		expect(made.status).toBe(200);
 		const job = await made.json<{ id: string; mode: string }>();
 		expect(job.mode).toBe("expressive");
+		const studio = await request("/admin/generation-jobs", "GET", undefined, ownerToken);
+		expect(await studio.json()).toMatchObject({
+			active: [{ id: job.id, rendition: "chatterbox-af-heart" }],
+		});
 		expect((await (await claim()).json<{ job: unknown }>()).job).toBeNull();
 		const current = await (await request("/source-books?q=alice")).json<{
 			books: { job_mode: string; job_id: string }[];

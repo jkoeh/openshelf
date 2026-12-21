@@ -78,7 +78,7 @@ flowchart LR
         W_AUTH[Google ID verification and D1 sessions]
         W_UPLOAD[Creator uploads and reading copy<br/>leased PC original download]
         W_ACCESS[Book access check<br/>completed public or creator only]
-        W_JOBS[Public standard audio requests/status<br/>Owner cancel/retry/regenerate/priority<br/>Owner bounded queue and recent history<br/>Owner OpenAI-directed Chatterbox requests<br/>PC claim/heartbeat/finish]
+        W_JOBS[Public standard audio requests/status<br/>Owner cancel/retry/regenerate/priority<br/>Owner queue and history with catalog rendition<br/>Owner OpenAI-directed Chatterbox requests<br/>PC claim/heartbeat/finish]
     end
 
     R_JOBS --> W_CAT
@@ -266,7 +266,10 @@ Notes:
   `scripts/build-job-monitor.ps1` builds the ignored executable from
   `scripts/job-monitor-launcher.cs` with the Windows .NET Framework compiler.
   It shows queued, running, expired-lease (stuck), and recent terminal jobs,
-  plus the local consumer process and log. Queued jobs have normal or high
+  plus the local consumer process and log. Queue and history display the
+  catalog rendition selected for publication. Redacted account documents
+  and standard jobs without a known rendition show a generic Standard label.
+  Queued jobs have normal or high
   priority; claim takes high-priority queued jobs first and preserves FIFO within
   each level. Priority changes do not preempt a running job or bypass start and
   queue caps. Cancel uses the existing owner endpoint and revokes a running
@@ -358,7 +361,8 @@ npm run typecheck    # Type-check worker + client
 CI installs CPU-only test dependencies from `pipeline/requirements-test.txt` and
 runs the full offline Python suite with `python -m unittest discover -s pipeline/tests -t . -v`.
 Model downloads, GPU synthesis and live alignment remain opt-in integration QA.
-The client has mocked browser flows (`npm run test:e2e`) and a separate real API
+The client has mocked browser flows (`npm run test:e2e`), including a Studio
+fixture that checks active and recent narrator labels, and a separate real API
 browser suite (`npm run test:e2e:integration`, both from `client/`). The latter
 uses a temporary local Worker/D1/R2 harness under `worker/tests/browser/`, applies
 all migrations, and never loads production credentials or remote bindings.

@@ -31,9 +31,11 @@ const Job = z
 		updated_at: z.string(),
 	})
 	.openapi("GenerationJob");
+const TargetRendition = z.enum(["kokoro-af-heart", "qwen3-serena", "chatterbox-af-heart"]);
 const ManagedJob = Job.extend({
 	title: z.string(),
 	author: z.string(),
+	rendition: TargetRendition.nullable(),
 	priority: z.number().int().min(0).max(1),
 	attempts: z.number().int(),
 	lease_until: z.string().nullable(),
@@ -250,6 +252,7 @@ interface Row {
 interface ManagedRow extends Row {
 	title: string;
 	author: string;
+	language: string;
 	priority: number;
 	lease_until: string | null;
 	account_upload: number;
@@ -285,9 +288,20 @@ const fields =
 const managedFields = `${fields
 	.split(",")
 	.map((field) => `j.${field}`)
-	.join(",")},j.priority,j.lease_until,b.title,b.author,(u.user_id IS NOT NULL) AS account_upload`;
+	.join(
+		",",
+	)},j.priority,j.lease_until,b.title,b.author,b.language,(u.user_id IS NOT NULL) AS account_upload`;
 const managedFrom = `FROM generation_jobs j JOIN source_books b ON b.source_id=j.source_id
 	LEFT JOIN owner_uploads u ON u.source_id=j.source_id`;
+function targetRendition(
+	mode: Row["mode"],
+	language: string | null,
+): z.infer<typeof TargetRendition> | null {
+	if (mode === "expressive") return "chatterbox-af-heart";
+	if (language === "zh") return "qwen3-serena";
+	if (language === "en") return "kokoro-af-heart";
+	return null;
+}
 function managedJob(row: ManagedRow): z.infer<typeof ManagedJob> {
 	return {
 		...publicJob(row),
@@ -296,6 +310,7 @@ function managedJob(row: ManagedRow): z.infer<typeof ManagedJob> {
 			: {}),
 		title: row.account_upload ? "User document" : row.title,
 		author: row.account_upload ? "Private" : row.author,
+		rendition: row.account_upload ? null : targetRendition(row.mode, row.language),
 		priority: row.priority,
 		attempts: row.attempts,
 		lease_until: row.lease_until,
@@ -379,12 +394,8 @@ async function verifyPublished(
 		.JOB_DB!.prepare("SELECT language FROM source_books WHERE source_id=?")
 		.bind(row.source_id)
 		.first<string>("language");
-	const selectedRendition =
-		row.mode === "expressive"
-			? "chatterbox-af-heart"
-			: language === "zh"
-				? "qwen3-serena"
-				: "kokoro-af-heart";
+	const selectedRendition = targetRendition(row.mode, language);
+	if (!selectedRendition) return false;
 	const manifest = await env.R2_BUCKET.get(r2Key.bookManifest(author, title));
 	if (!manifest) return false;
 	const book = (await manifest.json().catch(() => null)) as {

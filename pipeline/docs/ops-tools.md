@@ -188,7 +188,11 @@ Runtime is required. No JavaScript/Python application bridge is exposed. It read
 production owner token from `worker/.secrets/prod-owner-token`, refreshes the
 owner-only queue view every 15 seconds, and shows active/recent jobs, priority,
 attempts, stage, heartbeat/lease expiry, local consumer status, and local log
-tail. An expired running lease is labeled stuck; a long but heartbeating job is
+tail. Active and recent jobs use the same narrator labels. Standard Mandarin
+uses Qwen3 · Serena, standard English uses Kokoro · Heart, and expressive
+English uses Chatterbox · Expressive. Studio shows Standard for account
+documents and for standard jobs with missing or unknown rendition data.
+An expired running lease is labeled stuck; a long but heartbeating job is
 still working. Only a queued job may be set high/normal priority. Cancel asks
 for confirmation, revokes its Worker lease, and the PC stops a running child at
 its next heartbeat. Failed/canceled jobs with fewer than three attempts offer

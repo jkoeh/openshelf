@@ -169,10 +169,12 @@ describe("account document jobs", () => {
 			source_id: "user-document",
 			title: "User document",
 			author: "Private",
+			rendition: null,
 			author_slug: null,
 			title_slug: null,
 		});
 		expect(JSON.stringify(queue)).not.toContain(upload.id);
+		expect(queue.active.find(({ id }) => id === accountJob.id)).not.toHaveProperty("language");
 		const priority = await request(`/admin${jobs}/${accountJob.id}/priority`, "POST", {
 			headers: ownerHeaders,
 			body: { priority: "high" },

@@ -209,6 +209,9 @@ the PC stops at its next rejected heartbeat. The owner can retry failed or
 canceled jobs with fewer than three attempts. Retry requeues the same job and
 build, clears its error, and reserves another daily start atomically with the
 queue transition; the 300-per-day and three-pending-job caps still apply.
+The monitor and publication verifier use the same mode and source language
+to select a catalog job's target rendition. Keep that selection private for
+account uploads, including in history and priority responses.
 The local Windows monitor uses owner authentication for a bounded, no-store
 queue view: all active jobs (the queue cap bounds these) plus the 20 most recent
 terminal jobs, joined to source title/author. It receives priority, attempts,

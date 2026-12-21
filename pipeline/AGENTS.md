@@ -118,6 +118,9 @@ under `pipeline/src/openshelf/pipeline/engines/`.
   It shows the local consumer PID and log through a server bound only to
   127.0.0.1 on an ephemeral port. job_monitor_web.py serves only allowlisted
   assets from monitor/ and authenticated, bounded data/control endpoints.
+  Studio uses the Worker's target rendition for both active and recent
+  catalog jobs. Account imports omit the rendition. Missing rendition data
+  from older Workers must never imply an English voice.
   The native host supplies the random authentication header only to requests
   for this server's local API. Embedded mode does not put tokens in URLs or
   browser storage; refresh and navigation continue to work. The isolated WebView

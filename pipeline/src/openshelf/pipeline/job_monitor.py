@@ -68,12 +68,13 @@ class MonitoredJob:
     updated_at: str
     lease_until: str | None
     error_code: str | None
+    rendition: str | None = None
 
     @classmethod
     def from_api(cls, data: dict) -> MonitoredJob:
-        fields = {key: data[key] for key in cls.__dataclass_fields__}
+        fields = {key: data[key] for key in cls.__dataclass_fields__ if key in data}
         if fields["source_id"] == "user-document":
-            fields.update(title="Account document", author="Account upload", error_code=None)
+            fields.update(title="Account document", author="Account upload", error_code=None, rendition=None)
         return cls(**fields)
 
     def status(self, current: datetime | None = None) -> str:

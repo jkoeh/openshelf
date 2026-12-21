@@ -22,7 +22,8 @@ consume only global starts.
 Only PCs advertising `user_documents` can claim an account upload, including
 expired work. Legacy owner documents still require `documents`. The language
 capabilities apply to both. The Studio queue can show account-job state,
-attempts and lease timing with redacted book information. The platform owner
+attempts and lease timing with redacted book information. Studio receives
+neither the language nor the target rendition for account uploads. The platform owner
 cannot reprioritize, cancel or retry account jobs through Studio.
 
 The processor writes account output under `user-books/{uploadId}/`. Completion

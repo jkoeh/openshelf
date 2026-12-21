@@ -66,6 +66,19 @@ class DashboardTests(unittest.TestCase):
         self.api.list_jobs.assert_not_called()
         self.assertEqual(self.request(method="OPTIONS")[0], 403)
 
+    def test_status_passes_catalog_renditions_and_hides_account_renditions(self):
+        row = monitor.MonitoredJob.from_api
+        self.api.list_jobs.return_value = (
+            [row(job(rendition="qwen3-serena")), row(job()),
+             row(job(source_id="user-document", rendition="qwen3-serena"))],
+            [row(job(state="completed", rendition="kokoro-af-heart"))],
+        )
+        status, body, _ = self.request()
+        self.assertEqual(status, 200)
+        snapshot = json.loads(body)
+        self.assertEqual([item["rendition"] for item in snapshot["active"]], ["qwen3-serena", None, None])
+        self.assertEqual(snapshot["recent"][0]["rendition"], "kokoro-af-heart")
+
     def test_static_assets_are_allowlisted_and_framing_blocked(self):
         for path in ("/", "/dashboard.js", "/dashboard.css"):
             status, body, headers = self.request(path, **{"X-Monitor-Token": ""})
