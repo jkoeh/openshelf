@@ -54,11 +54,11 @@ export default function BookDetailPage() {
 	const uploaded = params.author === "user-book";
 	const { ready, accountId, identityReady } = useUploadedBookGate(uploaded);
 	const { colors } = useTheme();
-	const detail = ready && identityReady ? (
+	const detail = ready ? (
 		<BookDetail
-			key={JSON.stringify([params.author, params.title, accountId])}
+			key={JSON.stringify([params.author, params.title, uploaded ? accountId : undefined])}
 			params={params}
-			accountId={accountId ?? (uploaded ? null : undefined)}
+			accountId={accountId ?? (uploaded || !identityReady ? null : undefined)}
 		/>
 	) : (
 		<ActivityIndicator style={{ flex: 1 }} color={colors.primary} />
@@ -91,6 +91,7 @@ function BookDetail({
 	const router = useRouter();
 	const uploaded = author === "user-book";
 	const credentials = uploaded ? (accountId ? "same-origin" : "omit") : undefined;
+	const preferenceAccount = uploaded ? accountId : undefined;
 	const { progress: latest, ready } = useReadingProgress(`book/${author}/${title}`, accountId, "detail");
 	const [manualSelection, setManualSelection] = useState(false);
 	const [refreshVersion, setRefreshVersion] = useState(0);
@@ -116,7 +117,7 @@ function BookDetail({
 		setError(null);
 		setManifest(null);
 		setBuilds(null);
-		const saved = getSavedBuildSelection(author, title, uploaded ? accountId : undefined);
+		const saved = getSavedBuildSelection(author, title, preferenceAccount);
 		setManualSelection(false);
 		setSelectedRenditionKey(saved?.rendition ?? rendition ?? null);
 		setSelectedBuildId(saved?.build ?? build ?? null);
@@ -142,7 +143,7 @@ function BookDetail({
 				if (!controller.signal.aborted) setBuilds(null);
 			});
 		return () => controller.abort();
-	}, [author, title, rendition, build, refreshVersion, uploaded, accountId, credentials]);
+	}, [author, title, rendition, build, refreshVersion, uploaded, preferenceAccount, credentials]);
 
 	if (loading) {
 		return (
@@ -254,7 +255,7 @@ function BookDetail({
 			author,
 			title,
 			{ rendition: renditionKey, build: option.build, updatedAt: new Date().toISOString() },
-			uploaded ? accountId : undefined,
+			preferenceAccount,
 		);
 	};
 

@@ -28,6 +28,9 @@ signed-in position silently when its build is still available. An explicit
 chapter, time or Start Listening request takes precedence over implicit resume.
 When reading silently, restoring the text position takes precedence over
 automatic scrolling to the audio cursor until playback starts.
+Account changes reset the bookmark scope without remounting the public book
+detail page. Its session-expiry message must remain visible. Uploaded books
+still unmount when authorization changes.
 
 Each changed local position is journaled immediately in MMKV under the account
 and title. Network writes coalesce on a ten-second interval during reading;
