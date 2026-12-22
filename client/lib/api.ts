@@ -1,5 +1,6 @@
 import { API_BASE, hasSameOriginApi } from "../constants/config";
 import type { ArticleCapture } from "./article-capture";
+import type { ReadingPosition, ReadingProgressRecord } from "./reading-progress";
 import { readBoundedSource, standardEbooksEpubUrl } from "./standard-ebooks";
 import type {
 	BookBuildsResponse,
@@ -114,12 +115,13 @@ function accountUrl(path: string): string {
 
 async function accountRequest<T>(
 	path: string,
-	{ session, method = "GET", body, signal, headers }: {
+	{ session, method = "GET", body, signal, headers, keepalive }: {
 		session?: SessionAccess;
-		method?: "GET" | "POST" | "DELETE";
+		method?: "GET" | "POST" | "PUT" | "DELETE";
 		body?: object | FormData;
 		signal?: AbortSignal;
 		headers?: Record<string, string>;
+		keepalive?: boolean;
 	} = {},
 ): Promise<T> {
 	const multipart = body instanceof FormData;
@@ -135,6 +137,7 @@ async function accountRequest<T>(
 		body: multipart ? body : body ? JSON.stringify(body) : undefined,
 		signal,
 		cache: "no-store",
+		...(keepalive ? { keepalive } : {}),
 	});
 }
 
@@ -148,6 +151,36 @@ export function signInWithGoogle(credential: string, session: SessionAccess): Pr
 
 export function signOutAccount(session: SessionAccess): Promise<OpenShelfSession> {
 	return accountRequest("/auth/logout", { session, method: "POST" });
+}
+
+function readingProgressPath(key: string): string {
+	return `/reading-progress?key=${encodeURIComponent(key)}`;
+}
+
+export function fetchReadingProgress(
+	key: string,
+	session: SessionAccess,
+	signal?: AbortSignal,
+): Promise<{ progress: ReadingProgressRecord | null }> {
+	return accountRequest(readingProgressPath(key), {
+		signal,
+		headers: { "X-CSRF-Token": session.csrf },
+	});
+}
+
+export function putReadingProgress(
+	key: string,
+	session: SessionAccess,
+	position: ReadingPosition & { revision: number },
+	{ signal, keepalive }: { signal?: AbortSignal; keepalive?: boolean } = {},
+): Promise<{ progress: ReadingProgressRecord }> {
+	return accountRequest(readingProgressPath(key), {
+		session,
+		method: "PUT",
+		body: position,
+		signal,
+		keepalive,
+	});
 }
 
 export function fetchOwnerUploads(signal?: AbortSignal): Promise<{ uploads: OwnerUpload[] }> {
@@ -293,12 +326,13 @@ export function fetchSection(
 	build: string,
 	signal?: AbortSignal,
 	credentials?: RequestCredentials,
+	fresh = false,
 ): Promise<SectionResponse> {
 	const search = new URLSearchParams({ rendition, build });
 	return fetchJson<SectionResponse>(
 		`${API_BASE}${bookPath(author, title)}/sections/${sequence}?${search}`,
-		author === "user-book" || signal || credentials
-			? { ...(author === "user-book" ? { cache: "no-store", redirect: "error" } : {}), ...(signal ? { signal } : {}), ...(credentials ? { credentials } : {}) }
+		author === "user-book" || signal || credentials || fresh
+			? { ...(author === "user-book" || fresh ? { cache: "no-store" } : {}), ...(author === "user-book" ? { redirect: "error" } : {}), ...(signal ? { signal } : {}), ...(credentials ? { credentials } : {}) }
 			: undefined,
 	);
 }

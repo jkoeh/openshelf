@@ -10,7 +10,7 @@ const CORS_HEADERS = {
 };
 
 export const cors = createMiddleware<{ Bindings: Env }>(async (c, next) => {
-	if (/^\/api\/v1\/(auth|uploads)(\/|$)/.test(c.req.path)) {
+	if (/^\/api\/v1\/(auth|uploads|reading-progress)(\/|$)/.test(c.req.path)) {
 		return next();
 	}
 	if (c.req.method === "OPTIONS") {

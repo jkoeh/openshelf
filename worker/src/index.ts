@@ -16,6 +16,7 @@ import {
 } from "./routes/generation-jobs";
 import health from "./routes/health";
 import { internal as internalUploads, owner as ownerUploads } from "./routes/owner-uploads";
+import readingProgress from "./routes/reading-progress";
 import sections from "./routes/sections";
 import sourceBooks, { internal as internalSourceBooks } from "./routes/source-books";
 import { userUploads } from "./routes/user-uploads";
@@ -29,6 +30,7 @@ app.use("*", cors);
 app.use("/api/v1/books/:author/:title/*", bookAccess);
 
 app.route("/api/v1/auth", auth);
+app.route("/api/v1/reading-progress", readingProgress);
 app.route("/api/v1/uploads", userUploads);
 app.route("/api/v1/health", health);
 app.route("/api/v1/admin", admin);

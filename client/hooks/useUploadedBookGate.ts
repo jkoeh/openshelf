@@ -30,6 +30,7 @@ export function useUploadedBookGate(uploaded: boolean) {
 	);
 	const active = useSyncExternalStore(subscribe, getPageActive, getServerPageActive);
 	return {
+		identityReady: !checking || user !== null,
 		ready: !uploaded || (focused && active && !checking && !logoutPending),
 		accountId: user?.id ?? null,
 	};

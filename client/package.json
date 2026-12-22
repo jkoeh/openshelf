@@ -9,10 +9,14 @@
     "web": "expo start --web",
     "check": "biome check .",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run",
+    "test": "vitest run --project unit",
+    "test:reader": "vitest run --config vitest.reader.config.ts",
+    "test:storybook": "vitest run --project storybook",
     "test:e2e": "playwright test",
     "test:e2e:integration": "playwright test --config playwright.integration.config.ts",
     "build:web": "expo export --platform web",
+    "storybook": "storybook dev --host localhost --port 6006",
+    "build:storybook": "storybook build",
     "build:ios": "eas build --platform ios",
     "build:android": "eas build --platform android"
   },
@@ -48,8 +52,13 @@
   },
   "devDependencies": {
     "@playwright/test": "^1.63.0",
+    "@storybook/addon-vitest": "^11.0.7",
+    "@storybook/react-vite": "^11.0.7",
     "@types/react": "~19.2.2",
+    "@vitest/browser-playwright": "^4.1.0",
+    "storybook": "^11.0.7",
     "typescript": "~5.9.2",
+    "vite": "^8.0.1",
     "vitest": "^4.1.0"
   },
   "private": true

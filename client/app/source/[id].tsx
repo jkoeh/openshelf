@@ -1,11 +1,13 @@
 import { useLocalSearchParams, useRouter } from "expo-router";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
 	AccessibilityInfo,
 	ActivityIndicator,
 	Animated,
-	Pressable,
+	type NativeScrollEvent,
+	type NativeSyntheticEvent,
 	Platform,
+	Pressable,
 	ScrollView,
 	Text,
 	View,
@@ -13,6 +15,7 @@ import {
 import Header from "../../components/Header";
 import SourceArticleTable from "../../components/SourceArticleTable";
 import SourceDocument from "../../components/SourceDocument";
+import { useReadingProgress } from "../../hooks/useReadingProgress";
 import { useTheme } from "../../hooks/useTheme";
 import { useUploadedBookGate } from "../../hooks/useUploadedBookGate";
 import {
@@ -32,14 +35,14 @@ const CHINESE_CHAPTER = /^第[一二三四五六七八九十百千〇零两兩\d
 export default function SourceReader() {
 	const params = useLocalSearchParams<SourceReaderParams>();
 	const uploaded = params.upload === "1";
-	const { ready, accountId } = useUploadedBookGate(uploaded);
+	const { ready, accountId, identityReady } = useUploadedBookGate(uploaded);
 	if (!ready) return null;
 	return (
 		<SourceReaderView
 			key={JSON.stringify([params.id, uploaded, uploaded ? accountId : null])}
 			params={params}
 			uploaded={uploaded}
-			canOpenUpload={accountId !== null}
+			accountId={accountId ?? (identityReady ? null : undefined)}
 		/>
 	);
 }
@@ -58,23 +61,31 @@ type SourceReaderParams = {
 function SourceReaderView({
 	params,
 	uploaded,
-	canOpenUpload,
+	accountId,
 }: {
 	params: SourceReaderParams;
 	uploaded: boolean;
-	canOpenUpload: boolean;
+	accountId: string | null | undefined;
 }) {
 	const router = useRouter();
 	const { colors } = useTheme();
 	const [upload, setUpload] = useState<UserUpload | null>(null);
-	const [accessDenied, setAccessDenied] = useState(uploaded && !canOpenUpload);
+	const [accessDenied, setAccessDenied] = useState(uploaded && !accountId);
 	const [sections, setSections] = useState<SourceSection[]>([]);
-	const [section, setSection] = useState(0);
+	const [position, setPosition] = useState({ section: 0, fraction: 0 });
+	const { section } = position;
 	const [job, setJob] = useState<GenerationJob | null>(null);
 	const [audioError, setAudioError] = useState("");
 	const [textError, setTextError] = useState("");
 	const [attempt, setAttempt] = useState(0);
 	const scroll = useRef<ScrollView>(null);
+	const scrollLayout = useRef({ viewport: 0, content: 0 });
+	const restored = useRef<typeof position | null>(null);
+	const scrollInputUntil = useRef(0);
+	const lastScroll = useRef(0);
+	const interacted = useRef(false);
+	const progressScope = useRef<{ accountId: typeof accountId; sections: SourceSection[] } | null>(null);
+	const hasLoadedPosition = useRef(false);
 	const storyOffset = useRef(0);
 	const bob = useRef(new Animated.Value(0)).current;
 	const started = useRef<{
@@ -84,10 +95,107 @@ function SourceReaderView({
 	const progress = audioCreation(job);
 	const jobId = uploaded ? upload?.job_id : params.job;
 	const uploadLoaded = upload !== null;
+	const syncAccount = accessDenied || (uploaded && !uploadLoaded) ? undefined : accountId;
+	const { ready: positionReady, progress: savedPosition, save, flush } = useReadingProgress(
+		`${uploaded ? "upload" : "source"}/${params.id}`,
+		syncAccount,
+		"reader",
+	);
 	const active =
 		(!uploaded || Boolean(jobId)) &&
 		!audioError &&
 		(!job || job.state === "queued" || job.state === "running");
+
+	useLayoutEffect(() => {
+		const previous = progressScope.current;
+		if (previous?.accountId !== syncAccount || previous?.sections !== sections) {
+			progressScope.current = { accountId: syncAccount, sections };
+			hasLoadedPosition.current = false;
+			if (previous?.sections !== sections || previous?.accountId !== undefined) {
+				interacted.current = false;
+				scrollInputUntil.current = 0;
+				setPosition({ section: 0, fraction: 0 });
+			}
+		}
+		if (!positionReady || !sections.length || hasLoadedPosition.current) return;
+		hasLoadedPosition.current = true;
+		if (!savedPosition || interacted.current) return;
+		setPosition({
+			section: Math.max(0, Math.min(sections.length - 1, savedPosition.section - 1)),
+			fraction: Math.max(0, Math.min(1, savedPosition.scroll)),
+		});
+	}, [positionReady, savedPosition, sections, syncAccount]);
+
+	const restoreScroll = useCallback(() => {
+		const { viewport, content } = scrollLayout.current;
+		if (restored.current === position || !scroll.current || !viewport || !content) return;
+		const offset = position.fraction * Math.max(0, content - viewport);
+		restored.current = position;
+		lastScroll.current = offset;
+		scrollInputUntil.current = 0;
+		scroll.current.scrollTo({ y: offset, animated: false });
+	}, [position]);
+	useLayoutEffect(restoreScroll, [restoreScroll]);
+
+	const markScrollInput = useCallback(() => {
+		scrollInputUntil.current = Date.now() + 1200;
+	}, []);
+	const attachScroll = useCallback((view: ScrollView | null) => {
+		scroll.current = view;
+		scrollLayout.current = { viewport: 0, content: 0 };
+		restored.current = null;
+		lastScroll.current = 0;
+		scrollInputUntil.current = 0;
+		storyOffset.current = 0;
+		if (!view) return;
+		const node = Platform.OS === "web" ? (view.getScrollableNode() as HTMLElement) : null;
+		const markScrollKey = (event: KeyboardEvent) => {
+			if (["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "].includes(event.key)) {
+				markScrollInput();
+			}
+		};
+		node?.addEventListener("wheel", markScrollInput, { passive: true });
+		node?.addEventListener("touchmove", markScrollInput, { passive: true });
+		node?.addEventListener("pointerdown", markScrollInput, { passive: true });
+		node?.addEventListener("keydown", markScrollKey);
+		return () => {
+			scroll.current = null;
+			node?.removeEventListener("wheel", markScrollInput);
+			node?.removeEventListener("touchmove", markScrollInput);
+			node?.removeEventListener("pointerdown", markScrollInput);
+			node?.removeEventListener("keydown", markScrollKey);
+		};
+	}, [markScrollInput]);
+
+	const saveSourcePosition = (index: number, fraction: number, immediate = false) => {
+		interacted.current = true;
+		save(
+			{ section: index + 1, audioTime: 0, scroll: fraction, rendition: null, build: null },
+			immediate,
+		);
+	};
+	const recordLayout = (field: "viewport" | "content", height: number) => {
+		if (scrollLayout.current[field] !== height) {
+			scrollLayout.current[field] = height;
+			scrollInputUntil.current = 0;
+		}
+		restoreScroll();
+	};
+	const onScroll = ({ nativeEvent: event }: NativeSyntheticEvent<NativeScrollEvent>) => {
+		const range = Math.max(0, event.contentSize.height - event.layoutMeasurement.height);
+		const { viewport, content } = scrollLayout.current;
+		const geometryChanged = Math.abs(range - Math.max(0, content - viewport)) > 1;
+		const y = Math.max(0, Math.min(range, event.contentOffset.y));
+		const moved = Math.abs(y - lastScroll.current) > 0.5;
+		lastScroll.current = y;
+		if (
+			range && moved && !geometryChanged &&
+			restored.current === position && Date.now() <= scrollInputUntil.current
+		) {
+			markScrollInput();
+			saveSourcePosition(section, y / range);
+		}
+	};
 
 	useEffect(() => {
 		let alive = true;
@@ -146,7 +254,6 @@ function SourceReaderView({
 				}
 				if (controller.signal.aborted) return;
 				setSections(parseSourceEpub(bytes, language));
-				setSection(0);
 			} catch (error) {
 				if (controller.signal.aborted) return;
 				if (uploaded && error instanceof ApiError && [401, 403, 404].includes(error.status)) {
@@ -267,7 +374,8 @@ function SourceReaderView({
 						</Text>
 						<Pressable
 							accessibilityRole="button"
-							onPress={() =>
+						onPress={() => {
+							flush();
 								router.push({
 									pathname: "/read/[author]/[title]",
 									params: {
@@ -281,8 +389,8 @@ function SourceReaderView({
 													? "qwen3-serena"
 													: "kokoro-af-heart",
 									},
-								})
-							}
+							});
+						}}
 							style={{
 								backgroundColor: colors.primary,
 								borderRadius: 12,
@@ -366,7 +474,13 @@ function SourceReaderView({
 				/>
 			) : (
 				<ScrollView
-					ref={scroll}
+					key={section}
+					ref={attachScroll}
+					onLayout={({ nativeEvent }) => recordLayout("viewport", nativeEvent.layout.height)}
+					onContentSizeChange={(_width, height) => recordLayout("content", height)}
+					onScroll={onScroll}
+					onScrollBeginDrag={markScrollInput}
+					scrollEventThrottle={32}
 					contentContainerStyle={{
 						padding: 24,
 						maxWidth: 760,
@@ -380,12 +494,14 @@ function SourceReaderView({
 					{firstChapter > 0 && (
 						<Pressable
 							accessibilityRole="button"
-							onPress={() =>
-								scroll.current?.scrollTo({
-									y: Math.max(0, storyOffset.current - 12),
-									animated: false,
-								})
-							}
+							onPress={() => {
+								const { viewport, content } = scrollLayout.current;
+								const range = Math.max(0, content - viewport);
+								const y = Math.max(0, Math.min(range, storyOffset.current - 12));
+								if (y > 0) saveSourcePosition(section, y / range, true);
+								scrollInputUntil.current = 0;
+								scroll.current?.scrollTo({ y, animated: false });
+							}}
 							style={{ paddingVertical: 12, marginBottom: 12 }}
 						>
 							<Text style={{ color: colors.primary }}>Jump to first chapter / 跳至正文</Text>
@@ -441,8 +557,9 @@ function SourceReaderView({
 								accessibilityRole="button"
 								disabled={section + Number(step) < 0 || section + Number(step) >= sections.length}
 								onPress={() => {
-									setSection((value) => value + Number(step));
-									scroll.current?.scrollTo({ y: 0, animated: false });
+									const next = section + Number(step);
+									saveSourcePosition(next, 0, true);
+									setPosition({ section: next, fraction: 0 });
 								}}
 								style={{
 									padding: 12,

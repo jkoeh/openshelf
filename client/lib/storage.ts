@@ -1,4 +1,5 @@
 import { createMMKV } from "react-native-mmkv";
+import type { ReadingProgressCache } from "./reading-progress";
 
 let _storage: ReturnType<typeof createMMKV> | null = null;
 
@@ -53,6 +54,7 @@ export function saveSyncEnabled(enabled: boolean): void {
 export interface ReadingProgress {
 	section: number;
 	audioTime: number;
+	scroll?: number;
 	updatedAt: string;
 }
 
@@ -64,6 +66,51 @@ export interface SavedBuildSelection {
 
 function accountStorageKey(key: string, accountId?: string): string {
 	return accountId === undefined ? key : `account:${encodeURIComponent(accountId)}:${key}`;
+}
+
+function readProgressCache(storageKey: string): ReadingProgressCache | null {
+	try {
+		const raw = getStorage().getString(storageKey);
+		if (!raw) return null;
+		const cache = JSON.parse(raw) as ReadingProgressCache | null;
+		const position = cache?.progress;
+		if (!position || typeof cache?.dirty !== "boolean" ||
+			!Number.isSafeInteger(position.revision) || position.revision < 0 ||
+			!Number.isSafeInteger(position.section) || position.section < 1 ||
+			!Number.isFinite(position.audioTime) || position.audioTime < 0 ||
+			!Number.isFinite(position.scroll) || position.scroll < 0 || position.scroll > 1 ||
+			typeof position.updatedAt !== "string" ||
+			(position.rendition !== null && typeof position.rendition !== "string") ||
+			(position.build !== null && typeof position.build !== "string")) return null;
+		return cache;
+	} catch {
+		return null;
+	}
+}
+
+export function getAccountReadingProgress(key: string, accountId: string): ReadingProgressCache | null {
+	const prefix = accountStorageKey(`reading-progress:${key}`, accountId);
+	const confirmed = readProgressCache(`${prefix}:confirmed`);
+	const pending = readProgressCache(`${prefix}:pending`);
+	return pending && pending.progress.revision >= (confirmed?.progress.revision ?? 0)
+		? pending : confirmed;
+}
+
+export function saveAccountReadingProgress(
+	key: string,
+	accountId: string,
+	cache: ReadingProgressCache,
+): void {
+	try {
+		const prefix = accountStorageKey(`reading-progress:${key}`, accountId);
+		const storageKey = `${prefix}:${cache.dirty ? "pending" : "confirmed"}`;
+		const previous = readProgressCache(storageKey);
+		if (!previous || previous.progress.revision <= cache.progress.revision) {
+			getStorage().set(storageKey, JSON.stringify(cache));
+		}
+	} catch {
+		// The active reader retains its position in memory when browser storage fails.
+	}
 }
 
 function progressKey(

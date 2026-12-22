@@ -8,6 +8,7 @@ import {
 } from "react";
 import {
   type LayoutChangeEvent,
+  Platform,
   ScrollView,
   Text,
   View,
@@ -26,6 +27,9 @@ interface ReadingPaneProps {
   words?: WordEntry[];
   activeWordIndex?: number;
   activeChunkIndex?: number;
+  initialScroll?: number;
+  playing?: boolean;
+  onReadingScroll?: (fraction: number) => void;
   onWordPress?: (wordIndex: number) => void;
   formatted?: { section: SourceDocumentSection; timing: SourceBlockTiming[] };
 }
@@ -87,6 +91,9 @@ const ReadingPane = forwardRef<ScrollView, ReadingPaneProps>(
       words,
       activeWordIndex = -1,
       activeChunkIndex = -1,
+      initialScroll = 0,
+      playing = false,
+      onReadingScroll,
       onWordPress,
       formatted,
     },
@@ -110,6 +117,21 @@ const ReadingPane = forwardRef<ScrollView, ReadingPaneProps>(
     const [userScrolling, setUserScrolling] = useState(false);
     const resumeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
     const lastScrolledChunk = useRef(-1);
+    const viewport = useRef(0);
+    const height = useRef(0);
+    const moved = useRef(false);
+    const target = useRef<number | null>(null);
+    const restore = () => {
+      if (!initialScroll || moved.current || playing || !viewport.current) return;
+      // The web player can change height after loading its media metadata.
+      // Recalculate until the reader moves, including during a layout change.
+      const node = Platform.OS === "web" ? innerScrollRef.current?.getScrollableNode() as HTMLElement : null;
+      const range = node ? node.scrollHeight - node.clientHeight : height.current - viewport.current;
+      if (range <= 0) return;
+      target.current = initialScroll * range;
+      lastScrolledChunk.current = activeChunkIndex;
+      innerScrollRef.current?.scrollTo({ y: target.current, animated: false });
+    };
 
     // Expose scrollTo via forwarded ref
     useImperativeHandle(ref, () => innerScrollRef.current as ScrollView);
@@ -136,7 +158,7 @@ const ReadingPane = forwardRef<ScrollView, ReadingPaneProps>(
     // Auto-scroll to active chunk when it changes
     useEffect(() => {
       if (
-        userScrolling ||
+        userScrolling || (initialScroll > 0 && !playing) ||
         activeChunkIndex < 0 ||
         activeChunkIndex === lastScrolledChunk.current
       ) {
@@ -148,7 +170,7 @@ const ReadingPane = forwardRef<ScrollView, ReadingPaneProps>(
         lastScrolledChunk.current = activeChunkIndex;
         innerScrollRef.current?.scrollTo({ y: Math.max(0, y - 100), animated: true });
       }
-    }, [activeChunkIndex, userScrolling]);
+    }, [activeChunkIndex, userScrolling, playing, initialScroll]);
 
     // Reset on chapter change (when chunks change)
     useEffect(() => {
@@ -166,6 +188,25 @@ const ReadingPane = forwardRef<ScrollView, ReadingPaneProps>(
     return (
       <ScrollView
         ref={innerScrollRef}
+        onLayout={(event) => {
+          viewport.current = event.nativeEvent.layout.height;
+          restore();
+        }}
+        onContentSizeChange={(_, contentHeight) => {
+          height.current = contentHeight;
+          restore();
+        }}
+        scrollEventThrottle={150}
+        onScroll={({ nativeEvent }) => {
+          const range = nativeEvent.contentSize.height - nativeEvent.layoutMeasurement.height;
+          if (range <= 0) return;
+          const fraction = Math.min(1, Math.max(0, nativeEvent.contentOffset.y / range));
+          if (!moved.current && !playing && (target.current === null
+            ? !fraction || initialScroll > 0
+            : Math.abs(target.current - nativeEvent.contentOffset.y) < 1)) return;
+          moved.current = true;
+          onReadingScroll?.(fraction);
+        }}
         onScrollBeginDrag={handleScrollBeginDrag}
         onScrollEndDrag={handleScrollEndDrag}
         contentContainerStyle={{

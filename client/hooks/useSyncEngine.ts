@@ -21,7 +21,7 @@ export function useSyncEngine(
   author: string | undefined,
   title: string | undefined,
   chapter: number,
-  player: AudioPlayer | null,
+  player: Pick<AudioPlayer, "currentTime"> | null,
   syncEnabled: boolean,
   preloadedWords?: WordEntry[],
   playbackTime?: number,

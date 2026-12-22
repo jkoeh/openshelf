@@ -23,9 +23,10 @@ import AdminSignIn from "../../../components/AdminSignIn";
 import BookOwnerActions from "../../../components/BookOwnerActions";
 import Header from "../../../components/Header";
 import { useTheme } from "../../../hooks/useTheme";
+import { useReadingProgress } from "../../../hooks/useReadingProgress";
 import { useUploadedBookGate } from "../../../hooks/useUploadedBookGate";
 import { coverUrl, epubUrl, fetchBook, fetchBookBuilds } from "../../../lib/api";
-import { formatDuration, stringToHue } from "../../../lib/format";
+import { formatDuration, formatTime, sectionDisplayTitle, stringToHue } from "../../../lib/format";
 import { selectRendition } from "../../../lib/renditions";
 import {
 	getSavedBuildSelection,
@@ -51,13 +52,13 @@ function formatUploadedAt(value?: string) {
 export default function BookDetailPage() {
 	const params = useLocalSearchParams<BookDetailParams>();
 	const uploaded = params.author === "user-book";
-	const { ready, accountId } = useUploadedBookGate(uploaded);
+	const { ready, accountId, identityReady } = useUploadedBookGate(uploaded);
 	const { colors } = useTheme();
-	const detail = ready ? (
+	const detail = ready && identityReady ? (
 		<BookDetail
-			key={JSON.stringify([params.author, params.title, uploaded ? accountId : undefined])}
+			key={JSON.stringify([params.author, params.title, accountId])}
 			params={params}
-			accountId={uploaded ? accountId : undefined}
+			accountId={accountId ?? (uploaded ? null : undefined)}
 		/>
 	) : (
 		<ActivityIndicator style={{ flex: 1 }} color={colors.primary} />
@@ -90,6 +91,8 @@ function BookDetail({
 	const router = useRouter();
 	const uploaded = author === "user-book";
 	const credentials = uploaded ? (accountId ? "same-origin" : "omit") : undefined;
+	const { progress: latest, ready } = useReadingProgress(`book/${author}/${title}`, accountId, "detail");
+	const [manualSelection, setManualSelection] = useState(false);
 	const [refreshVersion, setRefreshVersion] = useState(0);
 	const legacyHeader = uploaded ? null : <Header showBack rightElement={<AdminSignIn />} />;
 	const legacyErrorHeader = uploaded ? null : <Header title="Error" showBack rightElement={<AdminSignIn />} />;
@@ -113,7 +116,8 @@ function BookDetail({
 		setError(null);
 		setManifest(null);
 		setBuilds(null);
-		const saved = getSavedBuildSelection(author, title, accountId);
+		const saved = getSavedBuildSelection(author, title, uploaded ? accountId : undefined);
+		setManualSelection(false);
 		setSelectedRenditionKey(saved?.rendition ?? rendition ?? null);
 		setSelectedBuildId(saved?.build ?? build ?? null);
 		setSelectedEngine(null);
@@ -164,7 +168,11 @@ function BookDetail({
 	}
 
 	const hue = stringToHue(manifest.title);
-	const selected = selectRendition(manifest, selectedRenditionKey ?? undefined);
+	const retained = !manualSelection && latest?.rendition && latest.build &&
+		(manifest.renditions[latest.rendition]?.current_build === latest.build ||
+			builds?.renditions[latest.rendition]?.builds.some((item) => item.build === latest.build))
+		? latest : null;
+	const selected = selectRendition(manifest, retained?.rendition ?? selectedRenditionKey ?? undefined);
 
 	if (!selected) {
 		return (
@@ -181,16 +189,17 @@ function BookDetail({
 	}
 
 	const buildOptions = builds?.renditions[selected.key]?.builds ?? [];
-	const selectedBuild = selectedBuildId
-		? (buildOptions.find((option) => option.build === selectedBuildId) ?? null)
-		: null;
+	const selectedBuild = buildOptions.find((option) => option.build === (retained?.build ?? selectedBuildId));
 	const activeBuild =
 		selectedBuild ?? buildOptions.find((option) => option.is_current) ?? null;
 	const activeBuildId = activeBuild?.build ?? selected.rendition.current_build;
 	const activeDuration =
 		activeBuild?.total_duration_seconds ?? selected.rendition.total_duration_seconds;
 	const activeChapters = activeBuild?.sections ?? selected.rendition.sections;
-	const progress = getSavedProgress(author, title, selected.key, activeBuildId, accountId);
+	const saved = latest?.rendition === selected.key && latest.build === activeBuildId
+		? latest : getSavedProgress(author, title, selected.key, activeBuildId, accountId);
+	const chapter = activeChapters.find((item) => item.sequence === saved?.section);
+	const progress = ready && chapter ? saved : null;
 	const selectionGroups = builds
 		? Object.entries(builds.renditions).reduce<
 				{
@@ -236,6 +245,7 @@ function BookDetail({
 		: null;
 
 	const handleBuildSelect = (renditionKey: string, option: BookBuildOption) => {
+		setManualSelection(true);
 		setSelectedRenditionKey(renditionKey);
 		setSelectedBuildId(option.build);
 		setSelectedEngine(option.engine);
@@ -244,7 +254,7 @@ function BookDetail({
 			author,
 			title,
 			{ rendition: renditionKey, build: option.build, updatedAt: new Date().toISOString() },
-			accountId,
+			uploaded ? accountId : undefined,
 		);
 	};
 
@@ -556,16 +566,15 @@ function BookDetail({
 
 				{/* Action buttons */}
 				<View style={{ paddingHorizontal: 20, gap: 10, marginBottom: 24 }}>
+					{progress && chapter ? (
+						<Text numberOfLines={2} style={{ color: colors.textSecondary, textAlign: "center", fontSize: 14 }}>
+							{sectionDisplayTitle(chapter)}{progress.audioTime > 0 ? ` · ${formatTime(progress.audioTime)}` : ""}
+						</Text>
+					) : null}
 					{progress ? (
 						<Pressable
 							accessibilityRole="button"
-							onPress={() =>
-								router.push(
-									readUrl(
-										uploaded ? { resume: 1 } : { section: progress.section, time: progress.audioTime },
-									),
-								)
-							}
+							onPress={() => router.push(readUrl({ resume: 1, autoplay: 1 }))}
 							style={{
 								backgroundColor: colors.primary,
 								borderRadius: 12,
@@ -613,7 +622,7 @@ function BookDetail({
 					<View style={{ flexDirection: "row", gap: 10 }}>
 						<Pressable
 							accessibilityRole="button"
-							onPress={() => router.push(readUrl())}
+							onPress={() => router.push(readUrl(progress ? { resume: 1 } : {}))}
 							style={{
 								flex: 1,
 								backgroundColor: colors.surface,
@@ -626,7 +635,9 @@ function BookDetail({
 							}}
 						>
 							<BookOpen size={17} color={colors.text} strokeWidth={2.3} />
-							<Text style={{ color: colors.text, fontSize: 15, fontWeight: "500" }}>Read now</Text>
+							<Text style={{ color: colors.text, fontSize: 15, fontWeight: "500" }}>
+								{progress ? "Continue reading" : "Read now"}
+							</Text>
 						</Pressable>
 
 					</View>

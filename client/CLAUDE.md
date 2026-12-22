@@ -27,7 +27,7 @@ types.ts                    # Shared TypeScript types
 
 - Expo SDK 55, React Native 0.83
 - Expo Router v4 (file-based routing)
-- expo-audio (audio playback)
+- expo-audio on native and a persistent HTML audio element on web (audio playback)
 - NativeWind v4 (Tailwind for React Native)
 - lucide-react-native + react-native-svg (cross-platform SVG icons)
 - react-native-mmkv (persistent storage)
@@ -94,6 +94,21 @@ npm run build:web
   Deleting immediately after canceling running generation can return a brief
   wait message while the PC stops that work at its next heartbeat.
 - Hooks in `hooks/` bridge lib logic to React components
+- `useUploadedBookGate` also returns `identityReady` so public readers can
+  resolve the initial account without interrupting playback on a focus recheck.
+  `useReadingProgress(key, accountId, mode)` provides ready, progress, save
+  and flush. See [reading progress](docs/reading-progress.md) and
+  [source EPUB progress](docs/source-progress.md). Continue Listening restores
+  the saved section and time for the exact retained rendition/build. Continue
+  reading restores the section and relative scroll without starting playback.
+  Explicit chapter selection and Start Listening bypass saved positions.
+  Save on playback, pause, navigation and reading movement. Avoid recording
+  initial loading positions and stale audio from a previous chapter.
+- [Autoplay](docs/autoplay.md) covers source changes, failures and retries.
+  Run `npm run test:reader` for [headless Vitest](tests/reader/README.md).
+  [Storybook](docs/storybook.md) uses `.storybook/`, `tests/storybook/` and
+  `npm run storybook`, `npm run build:storybook`, `npm run test:storybook`.
+  CI runs both Vitest browser suites after installing Chromium.
 - Web uses the same-origin `/api/v1` route in production and local development.
   Native defaults to localhost:8787. Builds may set `EXPO_PUBLIC_API_BASE`.
   Web account features require a same-origin API even when a base is configured.

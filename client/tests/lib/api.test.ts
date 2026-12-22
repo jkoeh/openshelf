@@ -19,6 +19,8 @@ import {
 	regenerateGenerationJob,
 	requestExpressiveGenerationJob,
 	fetchSession,
+	fetchReadingProgress,
+	putReadingProgress,
 	signInWithGoogle,
 	signOutAccount,
 	fetchUserUploads,
@@ -48,6 +50,31 @@ afterEach(() => vi.unstubAllGlobals());
 
 const session = { csrf: "test-csrf" };
 const documentLocation = new URL("http://localhost:8787/");
+
+describe("account reading progress", () => {
+	it("preserves a source ID containing a colon and slashes and binds both requests to the session", async () => {
+		vi.stubGlobal("document", { location: documentLocation });
+		const key = "source/standardebooks:example/novel/contributor";
+		const position = { section: 2, audioTime: 0, scroll: 0.5, rendition: null, build: null, revision: 0 };
+		const progress = { ...position, revision: 1, updatedAt: "2026-12-12T12:00:00Z" };
+		mockFetch.mockResolvedValueOnce(jsonResponse({ progress: null }));
+		mockFetch.mockResolvedValueOnce(jsonResponse({ progress }));
+		expect(await fetchReadingProgress(key, session)).toEqual({ progress: null });
+		expect(await putReadingProgress(key, session, position, { keepalive: true })).toEqual({ progress });
+		const [[getUrl, getInit], [putUrl, putInit]] = mockFetch.mock.calls;
+		expect(new URL(getUrl).searchParams.get("key")).toBe(key);
+		expect(putUrl).toBe(getUrl);
+		expect(getInit).toMatchObject({
+			method: "GET", credentials: "same-origin", cache: "no-store", redirect: "error",
+			headers: { "X-CSRF-Token": session.csrf },
+		});
+		expect(putInit).toMatchObject({
+			method: "PUT", credentials: "same-origin", cache: "no-store", keepalive: true,
+			headers: { "X-CSRF-Token": session.csrf, "Content-Type": "application/json" },
+			body: JSON.stringify(position),
+		});
+	});
+});
 
 describe("source discovery and owner jobs", () => {
 	it("browses a bounded Chinese page without submitting an audio job", async () => {

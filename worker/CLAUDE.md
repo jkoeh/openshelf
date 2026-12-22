@@ -47,6 +47,7 @@ src/
   routes/               # one OpenAPIHono subapp per file; each defines route(s) via createRoute
     health.ts           # GET /api/v1/health
     auth.ts             # Browser Google credential exchange and session lifecycle
+    reading-progress.ts # Session-only D1 bookmarks with revision checks
     catalog.ts          # GET /api/v1/catalog — current D1 publications; authenticated R2 manifest sync
     book.ts             # GET /api/v1/books/:author/:title
     builds.ts           # GET /api/v1/books/:author/:title/builds — retained build selection metadata

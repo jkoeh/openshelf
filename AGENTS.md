@@ -83,6 +83,8 @@ flowchart LR
         W_SOURCE_EPUB[GET /source-books/:source_id/epub<br/>R2 reading copy independent of upstream/audio]
         W_ADMIN[GET /admin/me<br/>verify Google owner]
         W_AUTH[Google ID verification and D1 sessions]
+        W_PROGRESS[GET and PUT /reading-progress<br/>private D1 position per session user and title]
+        W_AUTH --> W_PROGRESS
         W_UPLOAD[Creator uploads and reading copy<br/>owner-only private article JSON<br/>leased PC original download]
         W_ACCESS[Book access check<br/>completed public or creator only]
         W_JOBS[Public standard audio requests/status<br/>Owner cancel/retry/regenerate/priority<br/>Owner queue and history with catalog rendition<br/>Owner OpenAI-directed Chatterbox requests<br/>PC claim/heartbeat/release/finish]
@@ -128,6 +130,7 @@ flowchart LR
         C5 -->|findWordAtTime| C6[active word / chunk]
         C6 --> C7[ReadingPane highlights word]
         C6 -.tap word.-> C4
+        C_SOURCE & C2 & C3 <-->|Signed-in resume| W_PROGRESS
     end
 
     W_CAT  --> C1
@@ -239,7 +242,8 @@ Notes:
 - `GET /catalog` queries the D1 publication index and returns `no-store` for browsing and search. PC-authenticated publication sync derives metadata from actual R2 root/rendition manifests; normal job completion and publication deletion update this index. `catalog.json` remains a publication audit/backfill artifact. Existing manual publications are backfilled before client rollout. Source and published searches normalize simplified/traditional Chinese while returning original metadata. Catalog rows include the default rendition and current build so the client can open a coherent snapshot.
 - `GET /books/:a/:t/builds` is the no-cache discovery API for build selection. It reads the book manifest's retained `available_builds`, enriches each retained build from its own `rendition-manifest.json`, and returns `uploaded_at` from the R2 object's upload timestamp. Omitting `build` in client URLs still means use the rendition's `current_build`.
 - The client stores the user's preferred build per book locally and uses that preference on the next book-detail load when the retained build still exists. Reading progress is keyed by book, rendition, and build so progress from one build cannot leak into another. The book-detail selector is collapsed by default, always shows the selected engine, groups choices by engine then voice, and lists builds by upload time while keeping raw build IDs internal.
-- The client does not poll status for sync; `useSyncEngine` reads `player.currentTime` directly inside `requestAnimationFrame` and only re-renders when the active word index changes.
+- Signed-in readers also save the most recent position per title in D1 (migration 0015). Source EPUB and published audio use separate coordinates. A published position includes the exact rendition and build. Prefer a still-available saved build for Continue. Session-only reads and CSRF-protected writes use revisions to prevent older tabs from overwriting newer positions. Anonymous reading stays local.
+- The client does not poll status for sync; `useSyncEngine` reads `player.currentTime` directly inside `requestAnimationFrame` and only re-renders when the active word index changes. Keep chapter autoplay intent across bounded transient retries and expose recovery on exhaustion.
 - Tap-to-seek in the reader looks up `words[i].start` and calls
   `player.seekTo`. Tapping the heading seeks to its first heading word.
 - Verified web owners can regenerate or delete from the published book detail

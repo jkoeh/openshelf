@@ -73,6 +73,11 @@ download. The account upload routes resolve ownership through the session,
 and the internal account original and reading routes additionally check a
 live job lease. See [Account document imports](user-uploads.md).
 
+The reading-progress routes use the same-origin session and require CSRF
+validation on PUT. They return a private position keyed by title, with a
+revision check to prevent concurrent overwrites. See
+[Reading progress](sessions.md#reading-progress).
+
 For generation routes, each request/response stays in `createRoute` Zod schemas.
 Owner and PC bearer tokens are distinct Worker secrets. Browser admin actions
 can use the same-origin Google-backed OpenShelf session for the exact verified

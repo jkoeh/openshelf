@@ -33,6 +33,8 @@ jobs:
           TRANSFORMERS_OFFLINE: '1'
       - run: npx playwright install --with-deps chromium
         working-directory: client
+      - run: npm run test:reader && npm run test:storybook
+        working-directory: client
       - run: npm run test:e2e
         working-directory: client
       - run: npm run test:e2e:integration
